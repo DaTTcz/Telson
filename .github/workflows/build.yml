@@ -138,13 +138,30 @@ jobs:
           set -eu
           R="target/$TARGET/release"
           mkdir -p dist/Telson
-          # Všechny soubory vedle binárky (telson, libcef.so, *.pak, *.bin, *.json…),
-          # bez meziproduktů Cargo.
-          find "$R" -maxdepth 1 -type f ! -name '*.d' ! -name '*.rlib' ! -name '.cargo-lock' \
-            -exec cp -a {} dist/Telson/ \;
-          [ -d "$R/locales" ] && cp -a "$R/locales" dist/Telson/
+          cp -a "$R/telson" dist/Telson/
+          # Soubory CEF build skript s --target neukládá vedle binárky – najít složku
+          # s libcef.so (target/release, target/<triple>/release nebo OUT_DIR crate cef).
+          CEF_DIR=""
+          for d in "$R" target/release; do
+            [ -f "$d/libcef.so" ] && { CEF_DIR="$d"; break; }
+          done
+          if [ -z "$CEF_DIR" ]; then
+            CEF_DIR=$(dirname "$(find target -name libcef.so -path '*release*' | head -n1)")
+          fi
+          echo "CEF ze složky: $CEF_DIR"
+          [ -f "$CEF_DIR/libcef.so" ] || { echo "::error::libcef.so se nenašla"; find target -name 'libcef*' | head; exit 1; }
+          # Knihovny a data CEF (ne meziprodukty Cargo ani CMake).
+          for f in "$CEF_DIR"/*.so "$CEF_DIR"/*.so.* "$CEF_DIR"/*.pak "$CEF_DIR"/*.bin \
+                   "$CEF_DIR"/*.dat "$CEF_DIR"/*.json "$CEF_DIR"/chrome-sandbox "$CEF_DIR"/CREDITS.html; do
+            [ -f "$f" ] && cp -a "$f" dist/Telson/
+          done
+          [ -d "$CEF_DIR/locales" ] && cp -a "$CEF_DIR/locales" dist/Telson/
+          rm -f dist/Telson/archive.json
+          # Bez ladicích symbolů (libcef.so má s nimi přes 1 GB).
+          strip --strip-unneeded dist/Telson/telson dist/Telson/*.so dist/Telson/*.so.* 2>/dev/null || true
           chmod +x dist/Telson/telson
           ls -la dist/Telson
+          du -sh dist/Telson
           OUT=$(dist/Telson/telson --version)
           echo "$OUT"
           [ "$OUT" = "Telson ${VERSION}" ] || { echo "::error::Binárka hlásí '$OUT', čekám Telson ${VERSION}"; exit 1; }
@@ -225,9 +242,19 @@ jobs:
           set -euo pipefail
           R="target/$TARGET/release"
           mkdir -p dist/Telson
-          find "$R" -maxdepth 1 -type f ! -name '*.d' ! -name '*.rlib' ! -name '*.pdb' ! -name '.cargo-lock' \
-            -exec cp -a {} dist/Telson/ \;
-          [ -d "$R/locales" ] && cp -a "$R/locales" dist/Telson/
+          cp -a "$R/telson.exe" dist/Telson/
+          CEF_DIR=""
+          for d in "$R" target/release; do
+            [ -f "$d/libcef.dll" ] && { CEF_DIR="$d"; break; }
+          done
+          if [ -z "$CEF_DIR" ]; then
+            CEF_DIR=$(dirname "$(find target -name libcef.dll -path '*release*' | head -n1)")
+          fi
+          for f in "$CEF_DIR"/*.dll "$CEF_DIR"/*.pak "$CEF_DIR"/*.bin "$CEF_DIR"/*.dat "$CEF_DIR"/*.json "$CEF_DIR"/CREDITS.html; do
+            [ -f "$f" ] && cp -a "$f" dist/Telson/
+          done
+          [ -d "$CEF_DIR/locales" ] && cp -a "$CEF_DIR/locales" dist/Telson/
+          rm -f dist/Telson/archive.json
           cd dist
           7z a "Telson-$TARGET.zip" Telson
       - name: Instalátor (Inno Setup)

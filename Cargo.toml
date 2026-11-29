@@ -1,0 +1,75 @@
+[package]
+name = "telson"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"
+description = "Telson – Web Internet Browser (Servo + Blink)"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/DaTTcz/Telson"
+publish = false
+
+[dependencies]
+# Jádro Servo – verze zafixovaná, embedding API se mění s každým vydáním.
+# Zapínáme totéž co servoshell (výchozí sada crate `servo` je úsporná):
+# * default_web_features – WebGL, WebGPU, WebXR, SubtleCrypto, schránka, brotli…
+# * media-gstreamer      – video a zvuk (<video>, <audio>, Web Audio) přes GStreamer
+# * gamepad              – Gamepad API
+servo = { version = "=0.8.0", features = ["default_web_features", "media-gstreamer", "gamepad"] }
+# Kvůli měření paměti stránek (Servo neexportuje typ zpětného volání) – stejná verze jako Servo.
+servo-base = "=0.8.0"
+# Stahování souborů v Servu (Servo 0.8 stahovat neumí). TLS přes rustls s poskytovatelem,
+# kterého Telson nastaví při spuštění (aws-lc-rs).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+
+# Jádro Blink přes CEF (Chromium Embedded Framework) – crate od Tauri.
+# Bez výchozích funkcí: nepotřebujeme sandbox ani nástroje pro balení.
+cef = { version = "=156.7.0", default-features = false }
+
+# Okno a GUI – verze sladěné se Servo 0.8.0 (stejné jako používá servoshell).
+winit = "0.30.13"
+egui = "0.34.3"
+egui-winit = { version = "0.34.3", default-features = false, features = ["clipboard", "wayland", "x11"] }
+egui_glow = { version = "0.34.3", features = ["winit"] }
+glow = "0.17.0"
+
+euclid = "0.22"
+url = "2.5"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
+log = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+# Systémová schránka pro taby s Blinkem (CEF bez okna se ke schránce Waylandu nedostane).
+# Stejná verze a funkce, jaké používá Servo.
+arboard = { version = "3", features = ["wayland-data-control"] }
+# Jazyk operačního systému (výchozí jazyk rozhraní – viz src/i18n.rs). Verze už je v Cargo.lock.
+sys-locale = "0.3"
+# Automatická aktualizace (src/update.rs): rozbalení tar.gz z GitHub Releases.
+# Verze už jsou v Cargo.lock (tahají je jiné závislosti).
+tar = "0.4"
+flate2 = "1"
+# Uložení profilů (JSON).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Sdílená paměť pro snímky z procesů se Servem (profily). Stejná verze jako v Servu.
+memmap2 = "0.9"
+# Hodiny ve stavovém řádku (místní čas).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Náhled poznámek jako Markdown (M↓). Verze 0.23 = egui 0.34; bez načítání obrázků.
+egui_commonmark = { version = "0.23", default-features = false, features = ["pulldown_cmark"] }
+
+# Servo je v debug režimu velmi pomalé – závislosti optimalizujeme naplno,
+# náš kód mírně (rychlá kompilace, ale žádné extrémně pomalé smyčky).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+# Kontroly pro vývojáře Serva (debug_assertions) vypnout: některé v Servu 0.8 shodí
+# skript stránky (např. fontfaceset.rs), kde vydání jen zapíše varování.
+debug-assertions = false
+# Ani kontroly přetečení: v release se čísla jen přetočí, ve vývojovém sestavení by
+# panika v kódu volaném z C++ (měření paměti v servo-script-bindings mem.rs) celý
+# proces shodila.
+overflow-checks = false
+
+[profile.release]
+debug = false

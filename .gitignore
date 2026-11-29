@@ -1,0 +1,12 @@
+# Soukromé poznámky – nejdou na GitHub
+/_soukrome/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

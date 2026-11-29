@@ -1,0 +1,336 @@
+name: Build
+
+# Stejný princip jako eR Commander:
+#
+# - push do main / pull request -> rychlá kontrola "check" (cargo check + cargo test, Linux).
+# - ruční spuštění (Actions -> Build -> Run workflow) -> plný build všech balíčků
+#   + test na distribucích, BEZ vydání releasu. Na vyzkoušení změn v buildu.
+# - push tagu "v*" (např. v0.1.0) -> plný build + testy + GitHub Release.
+#   Release vznikne jen tehdy, když build a testy pro Linux projdou.
+#   VERZE SE BERE Z TAGU: tag v0.1.0 -> build si přepíše verzi v Cargo.toml
+#   i Cargo.lock na 0.1.0 (jen v CI, nic se necommituje). Tag musí mít tvar vX.Y.Z.
+#
+# Telson není jedna binárka: vedle ní musí ležet soubory CEF (libcef.so / libcef.dll,
+# *.pak, *.bin, locales/…). Všechny balíčky proto obsahují celou složku "Telson/".
+#
+# Soubory v releasu (názvy MUSÍ sedět se src/update.rs, asset_name()):
+#   Telson-x86_64-unknown-linux-gnu.tar.gz   Linux přenosná složka (+ samo-aktualizace)
+#   Telson-x86_64.AppImage                   Linux univerzální (+ samo-aktualizace)
+#   telson_<verze>_amd64.deb                 Debian / Ubuntu / Mint (aktualizace novým balíčkem)
+#   telson-<verze>.x86_64.rpm                Fedora / openSUSE (aktualizace novým balíčkem)
+#   Telson-x86_64-pc-windows-msvc.zip        Windows přenosná složka (+ samo-aktualizace)
+#   Telson-setup-x86_64.exe                  Windows instalátor (+ samo-aktualizace)
+#
+# POZOR – Windows: Telson zatím na Windows nejde sestavit (procesy profilů se Servem
+# používají unixové sockety, servo_host.rs / servo_ipc.rs / servo_remote.rs). Job
+# build-windows je proto zatím "continue-on-error" a release vyjde i bez něj.
+#
+# Servo + CEF jsou velké: build trvá kolem hodiny a potřebuje hodně místa na disku,
+# proto se na začátku uvolní místo na runneru (free-disk-space).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Menší cache a rychlejší build v CI.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  # ── Rychlá kontrola (push do main / PR) ─────────────────────────────────
+  check:
+    if: "!startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'"
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+      - uses: actions/checkout@v7
+      - name: Systémové balíčky
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake curl g++ git gperf libdbus-1-dev \
+            libfreetype6-dev libgl1-mesa-dri libgles2-mesa-dev libglib2.0-dev libharfbuzz-dev \
+            liblzma-dev libudev-dev libunwind-dev libvulkan1 libx11-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxmu-dev libxmu6 libegl1-mesa-dev llvm-dev m4 \
+            xorg-dev libxkbcommon0 libxkbcommon-x11-0 python3 pkg-config ninja-build \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+            libgstreamer-plugins-good1.0-dev libgstrtspserver-1.0-dev libges-1.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        run: cargo check --locked --all-targets
+      - name: cargo test
+        run: cargo test --locked
+      - name: Překlady (chybí 0)
+        run: python3 tools/i18n_check.py
+
+  # ── Verze: z tagu (vX.Y.Z), při ručním spuštění z Cargo.toml ──────────
+  version:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            echo "Verze z tagu ${GITHUB_REF_NAME}: $VERSION"
+            if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::Tag ${GITHUB_REF_NAME} nemá tvar vX.Y.Z (např. v0.1.0)"
+              exit 1
+            fi
+          else
+            VERSION=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)
+            echo "Verze v Cargo.toml (ruční spuštění): $VERSION"
+            if [ -z "$VERSION" ]; then echo "::error::V Cargo.toml nebyla nalezena verze"; exit 1; fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  # ── Linux ───────────────────────────────────────────────────────────────
+  # Build na Ubuntu 22.04 (glibc 2.35) – poběží i na novějších distribucích
+  # (Mint 21+, Debian 12+, Fedora, openSUSE…).
+  build-linux:
+    needs: version
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+      - uses: actions/checkout@v7
+      - name: Systémové balíčky
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake curl g++ git gperf libdbus-1-dev \
+            libfreetype6-dev libgl1-mesa-dri libgles2-mesa-dev libglib2.0-dev libharfbuzz-dev \
+            liblzma-dev libudev-dev libunwind-dev libvulkan1 libx11-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxmu-dev libxmu6 libegl1-mesa-dev llvm-dev m4 \
+            xorg-dev libxkbcommon0 libxkbcommon-x11-0 python3 pkg-config ninja-build file \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+            libgstreamer-plugins-good1.0-dev libgstrtspserver-1.0-dev libges-1.0-dev \
+            libfuse2
+      - name: Verze do Cargo.toml / Cargo.lock
+        run: |
+          set -eu
+          sed -i '0,/^version = ".*"/s//version = "'"$VERSION"'"/' Cargo.toml
+          sed -i '/^name = "telson"$/{n;s/^version = ".*"/version = "'"$VERSION"'"/}' Cargo.lock
+          grep -m1 '^version' Cargo.toml
+          grep -A1 '^name = "telson"$' Cargo.lock
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Složka Telson/ (binárka + CEF)
+        run: |
+          set -eu
+          R="target/$TARGET/release"
+          mkdir -p dist/Telson
+          # Všechny soubory vedle binárky (telson, libcef.so, *.pak, *.bin, *.json…),
+          # bez meziproduktů Cargo.
+          find "$R" -maxdepth 1 -type f ! -name '*.d' ! -name '*.rlib' ! -name '.cargo-lock' \
+            -exec cp -a {} dist/Telson/ \;
+          [ -d "$R/locales" ] && cp -a "$R/locales" dist/Telson/
+          chmod +x dist/Telson/telson
+          ls -la dist/Telson
+          OUT=$(dist/Telson/telson --version)
+          echo "$OUT"
+          [ "$OUT" = "Telson ${VERSION}" ] || { echo "::error::Binárka hlásí '$OUT', čekám Telson ${VERSION}"; exit 1; }
+      - name: tar.gz (přenosná složka)
+        run: tar -czf "Telson-$TARGET.tar.gz" -C dist Telson
+      - name: AppImage
+        run: |
+          set -e
+          mkdir -p AppDir/usr/lib/telson AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+          cp -a dist/Telson/. AppDir/usr/lib/telson/
+          cp packaging/linux/telson.desktop AppDir/usr/share/applications/
+          cp packaging/linux/telson.desktop AppDir/
+          cp assets/icon/telson-256.png AppDir/usr/share/icons/hicolor/256x256/apps/telson.png
+          cp assets/icon/telson-256.png AppDir/telson.png
+          cat > AppDir/AppRun << 'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/lib/telson/telson" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          wget -q https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage -O appimagetool.AppImage
+          chmod +x appimagetool.AppImage
+          ./appimagetool.AppImage --appimage-extract > /dev/null
+          ARCH=x86_64 ./squashfs-root/AppRun AppDir Telson-x86_64.AppImage
+          chmod +x Telson-x86_64.AppImage
+      - name: .deb a .rpm (nfpm)
+        run: |
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update
+          sudo apt-get install -y nfpm
+          nfpm package -f packaging/linux/nfpm.yaml -p deb -t "telson_${VERSION}_amd64.deb"
+          nfpm package -f packaging/linux/nfpm.yaml -p rpm -t "telson-${VERSION}.x86_64.rpm"
+          ls -la *.tar.gz *.AppImage *.deb *.rpm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-tar
+          path: Telson-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-appimage
+          path: Telson-x86_64.AppImage
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-deb
+          path: telson_*_amd64.deb
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-rpm
+          path: telson-*.x86_64.rpm
+          if-no-files-found: error
+
+  # ── Windows (zatím se nesestaví – viz poznámka nahoře) ───────────────────
+  build-windows:
+    needs: version
+    runs-on: windows-latest
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verze do Cargo.toml / Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '0,/^version = ".*"/s//version = "'"$VERSION"'"/' Cargo.toml
+          sed -i '/^name = "telson"$/{n;s/^version = ".*"/version = "'"$VERSION"'"/}' Cargo.lock
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target $env:TARGET
+      - name: Složka Telson\ + zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          R="target/$TARGET/release"
+          mkdir -p dist/Telson
+          find "$R" -maxdepth 1 -type f ! -name '*.d' ! -name '*.rlib' ! -name '*.pdb' ! -name '.cargo-lock' \
+            -exec cp -a {} dist/Telson/ \;
+          [ -d "$R/locales" ] && cp -a "$R/locales" dist/Telson/
+          cd dist
+          7z a "Telson-$TARGET.zip" Telson
+      - name: Instalátor (Inno Setup)
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DVersion=$env:VERSION" packaging\windows\telson.iss
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/Telson-setup-x86_64.exe
+          if-no-files-found: error
+
+  # ── Test na distribucích ────────────────────────────────────────────────
+  # GUI se v CI spustit nedá, ale `--version` ověří, že se binárka i s knihovnami
+  # (CEF, GStreamer…) na distribuci načte a že balíček jde nainstalovat.
+  test-linux:
+    needs: [version, build-linux]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04 (.deb + AppImage)
+            image: ubuntu:22.04
+            package: deb
+          - name: Ubuntu 24.04 (.deb + AppImage)
+            image: ubuntu:24.04
+            package: deb
+          - name: Debian 13 (.deb + AppImage)
+            image: debian:trixie
+            package: deb
+          - name: Fedora (.rpm + AppImage)
+            image: fedora:latest
+            package: rpm
+    name: Test ${{ matrix.name }}
+    container:
+      image: ${{ matrix.image }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: pkg
+          merge-multiple: true
+      - name: Instalace balíčku
+        shell: bash
+        run: |
+          set -e
+          ls -la pkg
+          case "${{ matrix.package }}" in
+            deb)
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends ./pkg/*.deb ;;
+            rpm)
+              dnf install -y ./pkg/*.rpm ;;
+          esac
+      - name: Spuštění (--version)
+        shell: bash
+        run: |
+          set -u
+          failed=0
+          check() {
+            local label="$1"; shift
+            local out
+            out=$("$@" 2>&1); local rc=$?
+            echo "$label: $out"
+            if [ $rc -ne 0 ] || [ "$out" != "Telson ${VERSION}" ]; then
+              echo "::error::$label: spuštění selhalo (kód $rc): $out"
+              failed=1
+            fi
+          }
+          check "Nainstalovaný .${{ matrix.package }}" telson --version
+          test -f /usr/share/applications/telson.desktop || { echo "::error::Chybí .desktop soubor"; failed=1; }
+          mkdir -p tarbin && tar -xzf pkg/Telson-x86_64-unknown-linux-gnu.tar.gz -C tarbin
+          check "tar.gz" ./tarbin/Telson/telson --version
+          chmod +x pkg/Telson-x86_64.AppImage
+          check "AppImage" ./pkg/Telson-x86_64.AppImage --appimage-extract-and-run --version
+          exit $failed
+
+  # ── Release (jen z tagu, jen když Linux prošel) ──────────────────────────
+  release:
+    needs: [build-linux, test-linux, build-windows]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-linux.result == 'success' && needs.test-linux.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - run: ls -la artifacts
+      - name: GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.AppImage
+            artifacts/*.deb
+            artifacts/*.rpm
+            artifacts/*.zip
+            artifacts/*.exe
+          fail_on_unmatched_files: false
+          generate_release_notes: true

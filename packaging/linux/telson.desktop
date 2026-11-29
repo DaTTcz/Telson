@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Telson
+GenericName=Web Browser
+GenericName[cs]=Webový prohlížeč
+Comment=Web browser with the Servo and Blink engines and native profiles
+Comment[cs]=Webový prohlížeč s jádry Servo a Blink a nativními profily
+Exec=telson %u
+Icon=telson
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=telson
+StartupNotify=true

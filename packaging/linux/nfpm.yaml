@@ -1,0 +1,91 @@
+# Popis .deb a .rpm balíčku pro nfpm (https://nfpm.goreleaser.com).
+# VERSION dosazuje workflow (.github/workflows/build.yml) z tagu.
+#
+# Telson není jedna binárka – vedle ní musí ležet soubory CEF (libcef.so, *.pak,
+# locales/…), proto jde celá složka do /opt/telson a do /usr/bin jen odkaz.
+# Program v /opt pozná Telson jako instalaci z balíčku (update.rs, InstallMode::Package)
+# a místo samo-aktualizace nabídne stránku s novým balíčkem.
+name: telson
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: web
+priority: optional
+maintainer: David Trubka (DaTT.cz)
+vendor: DaTT.cz
+homepage: https://github.com/DaTTcz/Telson
+license: PolyForm-Noncommercial-1.0.0
+description: |
+  Web browser with two engines – Servo first, Blink (CEF) as a fallback.
+  Native profiles with separate logins, start page with cards, notes. Rust + egui.
+
+contents:
+  # Celá složka programu (binárka + CEF) – připravuje ji workflow v dist/Telson.
+  - src: ./dist/Telson/
+    dst: /opt/telson/
+    type: tree
+  - src: /opt/telson/telson
+    dst: /usr/bin/telson
+    type: symlink
+  - src: ./packaging/linux/telson.desktop
+    dst: /usr/share/applications/telson.desktop
+  - src: ./assets/icon/telson-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/telson.png
+  - src: ./assets/icon/telson-128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/telson.png
+  - src: ./assets/icon/telson-64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/telson.png
+  - src: ./assets/icon/telson-48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/telson.png
+
+overrides:
+  deb:
+    # Knihovny pro CEF (Chromium) a Servo (GStreamer, EGL…). Alternativy „|“ kvůli
+    # přejmenování na *t64 v Ubuntu 24.04+ / Debianu 13.
+    depends:
+      - libc6 (>= 2.35)
+      - libnss3
+      - libnspr4
+      - libatk1.0-0 | libatk1.0-0t64
+      - libatk-bridge2.0-0 | libatk-bridge2.0-0t64
+      - libcups2 | libcups2t64
+      - libasound2 | libasound2t64
+      - libglib2.0-0 | libglib2.0-0t64
+      - libdrm2
+      - libgbm1
+      - libxkbcommon0
+      - libxcomposite1
+      - libxdamage1
+      - libxrandr2
+      - libxfixes3
+      - libpango-1.0-0
+      - libcairo2
+      - libdbus-1-3
+      - libegl1
+      - libgl1
+      - libfontconfig1
+      - libfreetype6
+      - libharfbuzz0b
+      - libgstreamer1.0-0
+      - libgstreamer-plugins-base1.0-0
+      - libgstreamer-plugins-bad1.0-0
+    recommends:
+      - gstreamer1.0-plugins-good
+      - gstreamer1.0-plugins-bad
+      - gstreamer1.0-libav
+      - xdg-utils
+  rpm:
+    # Názvy z Fedory; slabé závislosti, aby šel balíček nainstalovat i jinde (openSUSE).
+    recommends:
+      - nss
+      - atk
+      - at-spi2-atk
+      - cups-libs
+      - alsa-lib
+      - mesa-libgbm
+      - libxkbcommon
+      - pango
+      - gstreamer1
+      - gstreamer1-plugins-base
+      - gstreamer1-plugins-bad-free
+      - xdg-utils

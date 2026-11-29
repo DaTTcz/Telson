@@ -138,7 +138,10 @@ jobs:
           set -eu
           R="target/$TARGET/release"
           mkdir -p dist/Telson
-          cp -a "$R/telson" dist/Telson/
+          # Program je telson.bin, "telson" je spouštěč (packaging/linux/telson-launcher.sh),
+          # který při chybějících systémových knihovnách použije lib-fallback/.
+          cp -a "$R/telson" dist/Telson/telson.bin
+          cp packaging/linux/telson-launcher.sh dist/Telson/telson
           # Soubory CEF build skript s --target neukládá vedle binárky – najít složku
           # s libcef.so (target/release, target/<triple>/release nebo OUT_DIR crate cef).
           CEF_DIR=""
@@ -158,8 +161,28 @@ jobs:
           [ -d "$CEF_DIR/locales" ] && cp -a "$CEF_DIR/locales" dist/Telson/
           rm -f dist/Telson/archive.json
           # Bez ladicích symbolů (libcef.so má s nimi přes 1 GB).
-          strip --strip-unneeded dist/Telson/telson dist/Telson/*.so dist/Telson/*.so.* 2>/dev/null || true
-          chmod +x dist/Telson/telson
+          strip --strip-unneeded dist/Telson/telson.bin dist/Telson/*.so dist/Telson/*.so.* 2>/dev/null || true
+          chmod +x dist/Telson/telson dist/Telson/telson.bin
+          # Záloha knihoven, které na čisté instalaci nemusí být (GStreamer a jeho méně
+          # obvyklé závislosti). Systémové verze mají přednost – viz spouštěč.
+          mkdir -p dist/Telson/lib-fallback
+          collect() {
+            ldd "$1" | awk '/=> \//{print $3}' \
+              | grep -E '/lib(gst|orc|graphene|gudev|unwind|dw|elf|cdparanoia|ogg|vorbis|opus|theora)[^/]*$' || true
+          }
+          for lib in $(collect dist/Telson/telson.bin); do
+            cp -L "$lib" dist/Telson/lib-fallback/
+          done
+          # i závislosti přibalených knihoven (2 kola stačí)
+          for round in 1 2; do
+            for f in dist/Telson/lib-fallback/*.so*; do
+              for lib in $(collect "$f"); do
+                [ -f "dist/Telson/lib-fallback/$(basename "$lib")" ] || cp -L "$lib" dist/Telson/lib-fallback/
+              done
+            done
+          done
+          strip --strip-unneeded dist/Telson/lib-fallback/* 2>/dev/null || true
+          echo "--- lib-fallback ---"; ls -la dist/Telson/lib-fallback
           ls -la dist/Telson
           du -sh dist/Telson
           OUT=$(dist/Telson/telson --version)

@@ -70,7 +70,12 @@ pub fn register() {
     let exe = match std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) {
         Some(appimage) => std::path::PathBuf::from(appimage),
         None => match std::env::current_exe() {
-            Ok(exe) => exe,
+            // V balících je program telson.bin a vedle něj spouštěč „telson“
+            // (přidá přibalené knihovny, když systému chybí) – spouštět ten.
+            Ok(exe) => match exe.parent().map(|d| d.join("telson")) {
+                Some(script) if exe.file_name().is_some_and(|n| n == "telson.bin") && script.is_file() => script,
+                _ => exe,
+            },
             Err(_) => return,
         },
     };

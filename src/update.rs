@@ -347,7 +347,15 @@ fn apply_portable(dir: &Path, file: &Path) -> Result<Restart, String> {
     move_tree(&root, dir)?;
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_file(file);
-    Ok(Restart::Run(dir.join(exe_name)))
+    Ok(Restart::Run(launcher(dir, &exe_name)))
+}
+
+/// Co spustit: v balících je program `telson.bin` a vedle něj spouštěč `telson`
+/// (skript, který při chybějících knihovnách přidá `lib-fallback/`).
+#[cfg(not(windows))]
+fn launcher(dir: &Path, exe_name: &std::ffi::OsStr) -> PathBuf {
+    let script = dir.join("telson");
+    if exe_name == "telson.bin" && script.is_file() { script } else { dir.join(exe_name) }
 }
 
 /// Přesune obsah `from` do `to` (podsložky rekurzivně, soubory přejmenováním).

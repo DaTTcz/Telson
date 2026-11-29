@@ -1156,9 +1156,9 @@ pub fn background_settings(ui: &mut egui::Ui, pages: &mut StartPages, profiles: 
                     ui.end_row();
                     if bg.daily == DailySource::CommonsCategory {
                         ui.label(t("Téma"));
-                        let preset = backgrounds::commons_topics().iter().find(|(_, c)| *c == bg.commons_category);
+                        let preset = backgrounds::commons_topics().into_iter().find(|(_, c)| *c == bg.commons_category);
                         egui::ComboBox::from_id_salt("start_bg_commons")
-                            .selected_text(preset.map_or(t("Vlastní kategorie"), |(name, _)| *name))
+                            .selected_text(preset.map_or(t("Vlastní kategorie"), |(name, _)| name))
                             .width(300.0)
                             .show_ui(ui, |ui| {
                                 for (name, category) in backgrounds::commons_topics() {

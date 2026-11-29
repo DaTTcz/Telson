@@ -307,6 +307,9 @@ pub fn show(
                 .max_rect(rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
+        // Pojistka: nic z karty nesmí zasahovat do sousedního sloupce (dlouhé texty, překlady).
+        let clip = child.clip_rect().intersect(rect.expand(2.0));
+        child.set_clip_rect(clip);
         let dragged = state.dragging == Some(card.id);
         if dragged {
             child.multiply_opacity(0.4);
@@ -934,7 +937,7 @@ fn weather_card(ui: &mut egui::Ui, card: &mut WeatherCard) -> bool {
     // ---- Hlavička: místo, den, ikona a teplota; vpravo pocitově, srážky, vítr ----
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(width * 0.55);
+            ui.set_width(width * 0.5);
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(egui::Label::new(egui::RichText::new(&place.name).size(22.0)).truncate())
                 .on_hover_text(if place.detail.is_empty() { place.name.clone() } else { place.detail.clone() });
@@ -951,27 +954,26 @@ fn weather_card(ui: &mut egui::Ui, card: &mut WeatherCard) -> bool {
                 });
             }
         });
+        // Vpravo pevná šířka – popisek se zkrátí, hodnota zůstane celá (i v delších překladech).
+        let side = (width * 0.5 - ui.spacing().item_spacing.x).max(60.0);
         ui.vertical(|ui| {
+            ui.set_width(side);
             ui.add_space(4.0);
-            egui::Grid::new("weather_now").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                if let Some(feels) = forecast.feels_like() {
-                    ui.weak(t("Pocitově"));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if let Some(feels) = forecast.feels_like() {
+                side_row(ui, side, &t("Pocitově"), |ui| {
                     ui.strong(format!("{} °C", temp_text(feels)));
-                    ui.end_row();
-                }
-                ui.weak(t("Srážky dnes"));
+                });
+            }
+            side_row(ui, side, &t("Srážky dnes"), |ui| {
                 ui.strong(format!("{:.1} mm", forecast.precip_today()));
-                ui.end_row();
-                if let Some(p) = &current {
-                    ui.weak(t("Vítr"));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.strong(wind_text(p.wind, card.kmh));
-                        wind_arrow(ui, p.wind_dir);
-                    });
-                    ui.end_row();
-                }
             });
+            if let Some(p) = &current {
+                side_row(ui, side, &t("Vítr"), |ui| {
+                    wind_arrow(ui, p.wind_dir);
+                    ui.strong(wind_text(p.wind, card.kmh));
+                });
+            }
         });
     });
     ui.add_space(6.0);
@@ -1579,4 +1581,16 @@ fn downloads_card(ui: &mut egui::Ui, id: u64, card: &ListCard, env: &mut CardEnv
                 }
             }
         });
+}
+
+/// Řádek v pravé části hlavičky Počasí: popisek vlevo (zkrátí se), hodnota vpravo.
+/// `value` přidává prvky zprava doleva.
+fn side_row(ui: &mut egui::Ui, width: f32, label: &str, value: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(egui::vec2(width, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        value(ui);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(label).weak()).truncate()).on_hover_text(label);
+        });
+    });
 }

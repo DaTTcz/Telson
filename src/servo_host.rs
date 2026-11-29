@@ -3,7 +3,7 @@
 //! Servo má nastavení, včetně složky s cookies, jedno pro celý proces (`servo_config::opts`
 //! je globální a jde nastavit jen jednou). Každý profil kromě výchozího proto dostane
 //! vlastní proces: hlavní okno spustí naši binárku znovu s přepínačem
-//! `--telson-servo-host <socket> <složka dat | ->`.
+//! `--telson-servo-host <socket / adresa#token> <složka dat | ->`.
 //!
 //! Proces si vytvoří skryté okno jen kvůli GL kontextu (GPU), Servo kreslí do offscreen
 //! FBO, snímky se čtou zpět do paměti a předávají hlavnímu oknu přes sdílenou paměť
@@ -13,7 +13,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
@@ -31,6 +30,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+#[cfg(target_os = "linux")]
 use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
@@ -39,7 +39,8 @@ use crate::servo_ipc::{self, FromHost, HOST_FLAG, HOST_VIEW_ID_BASE, ToHost, Vie
 
 /// Parametry procesu z příkazové řádky.
 pub struct HostArgs {
-    socket: PathBuf,
+    /// Kam se připojit (`servo_ipc::connect`).
+    socket: std::ffi::OsString,
     /// `None` = dočasný profil (data jen v paměti).
     config_dir: Option<PathBuf>,
 }
@@ -48,7 +49,7 @@ pub struct HostArgs {
 pub fn host_args() -> Option<HostArgs> {
     let args: Vec<String> = std::env::args().collect();
     let position = args.iter().position(|a| a == HOST_FLAG)?;
-    let socket = PathBuf::from(args.get(position + 1)?);
+    let socket = std::ffi::OsString::from(args.get(position + 1)?);
     let config_dir = args
         .get(position + 2)
         .filter(|dir| dir.as_str() != "-")
@@ -81,7 +82,7 @@ impl EventLoopWaker for HostWaker {
 pub fn run(args: HostArgs) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let stream = match UnixStream::connect(&args.socket) {
+    let stream = match servo_ipc::connect(&args.socket) {
         Ok(stream) => stream,
         Err(error) => {
             eprintln!("Telson (Servo): nepřipojil jsem se k hlavnímu oknu: {error}");
@@ -91,7 +92,8 @@ pub fn run(args: HostArgs) {
 
     // Skryté okno jde opravdu skrýt jen v X11 (na Waylandu se okno ukáže v liště úloh,
     // i když nemá obsah). Proto proces se Servem běží přes X11 (XWayland); když X11
-    // není k dispozici, zkusíme výchozí backend.
+    // není k dispozici, zkusíme výchozí backend. Jinde (Windows) jen výchozí.
+    #[cfg(target_os = "linux")]
     let event_loop = match EventLoop::<HostEvent>::with_user_event().with_x11().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
@@ -101,6 +103,10 @@ pub fn run(args: HostArgs) {
                 .expect("Nepodařilo se vytvořit EventLoop")
         },
     };
+    #[cfg(not(target_os = "linux"))]
+    let event_loop = EventLoop::<HostEvent>::with_user_event()
+        .build()
+        .expect("Nepodařilo se vytvořit EventLoop");
     let proxy = event_loop.create_proxy();
 
     // Čtení zpráv z hlavního okna ve vlastním vlákně.
@@ -132,7 +138,7 @@ pub fn run(args: HostArgs) {
 struct HostApp {
     args: HostArgs,
     proxy: EventLoopProxy<HostEvent>,
-    stream: UnixStream,
+    stream: servo_ipc::Stream,
     messages: Receiver<ToHost>,
     running: Option<HostRunning>,
 }
@@ -153,7 +159,7 @@ struct HostRunning {
     offscreen_ctx: Rc<OffscreenRenderingContext>,
     _window_ctx: Rc<WindowRenderingContext>,
     _window: Window,
-    stream: UnixStream,
+    stream: servo_ipc::Stream,
     active: Option<ViewId>,
     /// Hlavní okno ještě nepotvrdilo poslední snímek.
     awaiting_ack: bool,

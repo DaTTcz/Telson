@@ -422,7 +422,14 @@ pub fn directory() -> PathBuf {
     DIRECTORY.with(|d| d.borrow().clone()).unwrap_or_else(default_directory)
 }
 
+/// Systémová složka pro stahování (Windows: `%USERPROFILE%\Downloads`).
+#[cfg(windows)]
+pub fn default_directory() -> PathBuf {
+    crate::filepicker::home().join("Downloads")
+}
+
 /// Systémová složka pro stahování (`~/.config/user-dirs.dirs`).
+#[cfg(not(windows))]
 pub fn default_directory() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -482,11 +489,15 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-/// Otevře soubor nebo složku v systému (xdg-open).
+/// Otevře soubor nebo složku v systému (xdg-open, na Windows Průzkumník).
 pub fn open_path(path: &Path) {
     let path = path.to_path_buf();
     std::thread::spawn(move || {
-        let _ = std::process::Command::new("xdg-open")
+        #[cfg(windows)]
+        let program = "explorer";
+        #[cfg(not(windows))]
+        let program = "xdg-open";
+        let _ = std::process::Command::new(program)
             .arg(path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -704,8 +715,67 @@ impl Downloads {
     }
 }
 
+/// Systémové oznámení Windows (toast) přes Windows PowerShell a WinRT – bez další
+/// knihovny. Oznámení se zatím ukáže pod jménem PowerShellu (Telson nemá vlastní
+/// AppUserModelID). Běží ve vlákně, chyby se tiše přeskočí.
+#[cfg(windows)]
+pub fn system_notify(kind: NoticeKind, file_name: &str) {
+    use std::os::windows::process::CommandExt;
+    // Text do XML (escapovat) a do PowerShellu v apostrofech (zdvojit apostrofy).
+    let xml = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "''")
+    };
+    let script = format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+         $x = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+         $x.LoadXml('<toast><visual><binding template=''ToastGeneric''><text>{}</text><text>{}</text></binding></visual></toast>'); \
+         $app = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'; \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($x))",
+        xml(kind.title()),
+        xml(file_name),
+    );
+    // -EncodedCommand = Base64 z UTF-16LE – žádné potíže s uvozovkami a diakritikou.
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64(&bytes);
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand"])
+            .arg(encoded)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
+}
+
+/// Base64 (pro `powershell -EncodedCommand`).
+#[cfg(windows)]
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (chunk.get(1).copied().unwrap_or(0) as u32) << 8
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// Systémové oznámení plochy (freedesktop – KDE, GNOME…). Přes `notify-send`,
 /// když chybí, přes `gdbus`. Běží ve vlákně, chyby se tiše přeskočí.
+#[cfg(not(windows))]
 pub fn system_notify(kind: NoticeKind, file_name: &str) {
     let title = kind.title().to_string();
     let body = file_name.to_string();

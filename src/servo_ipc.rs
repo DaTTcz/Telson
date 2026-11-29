@@ -1,14 +1,18 @@
 //! Protokol mezi hlavním oknem Telsonu a procesem se Servem pro jeden profil.
 //!
-//! * Zprávy jdou přes unixový socket jako JSON, jedna zpráva na řádek.
+//! * Zprávy jdou jako JSON, jedna zpráva na řádek. Na Linuxu přes unixový socket,
+//!   na Windows přes TCP na `127.0.0.1` (náhodný port); proces se Servem pošle jako
+//!   první řádek tajný token z příkazové řádky, cizí spojení hlavní okno odmítne.
+//!   Rozdíly řeší `Stream`, `Listener` a `connect()` níže.
 //! * Snímky stránky se nepřenáší socketem, ale přes sdílenou paměť: proces se Servem
 //!   zapíše pixely (RGBA, řádky shora dolů) do souboru v `$XDG_RUNTIME_DIR` (tmpfs,
-//!   tedy jen v RAM), namapovaného do paměti, a pošle zprávu `Frame` s jeho cestou.
+//!   tedy jen v RAM; na Windows v dočasné složce), namapovaného do paměti, a pošle
+//!   zprávu `Frame` s jeho cestou.
 //!   Hlavní okno snímek zkopíruje a potvrdí ho (`FrameAck`); do té doby proces
 //!   další snímek nezapisuje.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -135,8 +139,133 @@ pub enum FromHost {
     Exited,
 }
 
+/// Spojení mezi hlavním oknem a procesem se Servem.
+#[cfg(unix)]
+pub type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+pub type Stream = std::net::TcpStream;
+
+/// Naslouchání hlavního okna, než se proces se Servem připojí.
+pub struct Listener {
+    #[cfg(unix)]
+    inner: std::os::unix::net::UnixListener,
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(windows)]
+    inner: std::net::TcpListener,
+    #[cfg(windows)]
+    token: String,
+    /// Co dostane proces se Servem na příkazové řádce (cesta k socketu / adresa a token).
+    address: OsString,
+}
+
+impl Listener {
+    /// Začne naslouchat; `name` = jedinečný název (pro soubor socketu na Linuxu).
+    #[cfg(unix)]
+    pub fn bind(name: &str) -> std::io::Result<Self> {
+        let path = runtime_dir().join(format!("{name}.sock"));
+        let _ = std::fs::remove_file(&path);
+        let inner = std::os::unix::net::UnixListener::bind(&path)?;
+        inner.set_nonblocking(true)?;
+        Ok(Self {
+            inner,
+            address: path.clone().into_os_string(),
+            path,
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn bind(_name: &str) -> std::io::Result<Self> {
+        let inner = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        inner.set_nonblocking(true)?;
+        let token = random_token();
+        let address = format!("{}#{token}", inner.local_addr()?).into();
+        Ok(Self { inner, token, address })
+    }
+
+    /// Parametr příkazové řádky pro proces se Servem.
+    pub fn address(&self) -> &OsString {
+        &self.address
+    }
+
+    /// Zkusí přijmout spojení (neblokuje – `WouldBlock`, když se ještě nikdo nepřipojil).
+    /// Vrácené spojení je už blokující.
+    pub fn accept(&self) -> std::io::Result<Stream> {
+        let (stream, _) = self.inner.accept()?;
+        stream.set_nonblocking(false)?;
+        #[cfg(windows)]
+        {
+            // Proces se Servem musí jako první řádek poslat token.
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+            let mut line = String::new();
+            // Čte se po bajtech, aby BufReader nespolkl první zprávy za tokenem.
+            let mut byte = [0u8; 1];
+            let mut reader = &stream;
+            while line.len() < 200 {
+                use std::io::Read;
+                if reader.read(&mut byte)? == 0 || byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0] as char);
+            }
+            stream.set_read_timeout(None)?;
+            if line.trim() != self.token {
+                // Cizí spojení: zahodit a čekat dál.
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "neplatný token"));
+            }
+            stream.set_nodelay(true)?;
+        }
+        Ok(stream)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Připojí proces se Servem k hlavnímu oknu (`address` z příkazové řádky).
+#[cfg(unix)]
+pub fn connect(address: &std::ffi::OsStr) -> std::io::Result<Stream> {
+    Stream::connect(address)
+}
+
+#[cfg(windows)]
+pub fn connect(address: &std::ffi::OsStr) -> std::io::Result<Stream> {
+    let address = address.to_string_lossy();
+    let (addr, token) = address
+        .split_once('#')
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "chybí token"))?;
+    let mut stream = Stream::connect(addr)?;
+    stream.set_nodelay(true)?;
+    stream.write_all(format!("{token}\n").as_bytes())?;
+    stream.flush()?;
+    Ok(stream)
+}
+
+/// Náhodný token (128 bitů z náhodných klíčů hashování standardní knihovny + čas a PID).
+#[cfg(windows)]
+fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = |salt: u64| {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(salt);
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", part(1), part(2))
+}
+
 /// Pošle zprávu jako jeden řádek JSON.
-pub fn send<T: Serialize>(stream: &mut UnixStream, message: &T) -> std::io::Result<()> {
+pub fn send<T: Serialize>(stream: &mut Stream, message: &T) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');
     stream.write_all(&line)?;
@@ -144,7 +273,7 @@ pub fn send<T: Serialize>(stream: &mut UnixStream, message: &T) -> std::io::Resu
 }
 
 /// Čte zprávy ze socketu, dokud se nezavře. Volat ve vlastním vlákně.
-pub fn read_loop<T: for<'de> Deserialize<'de>>(stream: UnixStream, mut on_message: impl FnMut(T)) {
+pub fn read_loop<T: for<'de> Deserialize<'de>>(stream: Stream, mut on_message: impl FnMut(T)) {
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         let Ok(line) = line else { break };

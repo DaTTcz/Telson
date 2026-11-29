@@ -21,9 +21,11 @@ name: Build
 #   Telson-x86_64-pc-windows-msvc.zip        Windows přenosná složka (+ samo-aktualizace)
 #   Telson-setup-x86_64.exe                  Windows instalátor (+ samo-aktualizace)
 #
-# POZOR – Windows: Telson zatím na Windows nejde sestavit (procesy profilů se Servem
-# používají unixové sockety, servo_host.rs / servo_ipc.rs / servo_remote.rs). Job
-# build-windows je proto zatím "continue-on-error" a release vyjde i bez něj.
+# POZOR – Windows: port se teprve ladí (krok88). Job build-windows je proto zatím
+# "continue-on-error" a release vyjde i bez něj. Na push běží i check-windows
+# (cargo check na Windows), aby chyby v kódu byly vidět bez plného buildu.
+# GStreamer pro Windows (MSVC) se bere ze stejného místa jako v CI Serva
+# (servo-build-deps, verze 1.22.8 – viz python/servo/platform/windows.py v repozitáři Serva).
 #
 # Servo + CEF jsou velké: build trvá kolem hodiny a potřebuje hodně místa na disku,
 # proto se na začátku uvolní místo na runneru (free-disk-space).
@@ -72,6 +74,58 @@ jobs:
         run: cargo test --locked
       - name: Překlady (chybí 0)
         run: python3 tools/i18n_check.py
+
+  # ── Rychlá kontrola na Windows (push do main / PR) ──────────────────────
+  # Jen cargo check – ukáže chyby v kódu pro Windows bez plného buildu.
+  check-windows:
+    if: "!startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'"
+    runs-on: windows-latest
+    continue-on-error: true
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@v7
+      # GStreamer MSVC (runtime + devel) – rozbalit MSI bez instalace (msiexec /a),
+      # pkg-config je v balíčku devel (jinak pkgconfiglite z Chocolatey).
+      - name: GStreamer – mezipaměť
+        id: gst
+        uses: actions/cache@v4
+        with:
+          path: C:\gst
+          key: gstreamer-msvc-x86_64-1.22.8
+      - name: GStreamer – stažení
+        if: steps.gst.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $base = 'https://github.com/servo/servo-build-deps/releases/download/msvc-deps'
+          foreach ($name in @('gstreamer-1.0-msvc-x86_64-1.22.8.msi', 'gstreamer-1.0-devel-msvc-x86_64-1.22.8.msi')) {
+            $msi = Join-Path $env:RUNNER_TEMP $name
+            Invoke-WebRequest "$base/$name" -OutFile $msi
+            $p = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', 'TARGETDIR=C:\gst') -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "msiexec ${name}: kód $($p.ExitCode)" }
+          }
+      - name: GStreamer – proměnné prostředí
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\gst\gstreamer\1.0\msvc_x86_64'
+          if (-not (Test-Path "$root\lib\pkgconfig\gobject-2.0.pc")) {
+            Get-ChildItem C:\gst -Directory -Recurse -Depth 3 | ForEach-Object FullName
+            throw "GStreamer není v $root"
+          }
+          if (-not (Test-Path "$root\bin\pkg-config.exe")) {
+            choco install pkgconfiglite -y --no-progress
+          }
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root\" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$root\lib\pkgconfig" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        run: cargo check --locked
 
   # ── Verze: z tagu (vX.Y.Z), při ručním spuštění z Cargo.toml ──────────
   version:
@@ -239,7 +293,7 @@ jobs:
           path: telson-*.x86_64.rpm
           if-no-files-found: error
 
-  # ── Windows (zatím se nesestaví – viz poznámka nahoře) ───────────────────
+  # ── Windows (port se ladí – viz poznámka nahoře) ─────────────────────────
   build-windows:
     needs: version
     runs-on: windows-latest
@@ -247,8 +301,46 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       TARGET: x86_64-pc-windows-msvc
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
       - uses: actions/checkout@v7
+      # GStreamer MSVC (runtime + devel) – rozbalit MSI bez instalace (msiexec /a),
+      # pkg-config je v balíčku devel (jinak pkgconfiglite z Chocolatey).
+      - name: GStreamer – mezipaměť
+        id: gst
+        uses: actions/cache@v4
+        with:
+          path: C:\gst
+          key: gstreamer-msvc-x86_64-1.22.8
+      - name: GStreamer – stažení
+        if: steps.gst.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $base = 'https://github.com/servo/servo-build-deps/releases/download/msvc-deps'
+          foreach ($name in @('gstreamer-1.0-msvc-x86_64-1.22.8.msi', 'gstreamer-1.0-devel-msvc-x86_64-1.22.8.msi')) {
+            $msi = Join-Path $env:RUNNER_TEMP $name
+            Invoke-WebRequest "$base/$name" -OutFile $msi
+            $p = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', 'TARGETDIR=C:\gst') -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "msiexec ${name}: kód $($p.ExitCode)" }
+          }
+      - name: GStreamer – proměnné prostředí
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\gst\gstreamer\1.0\msvc_x86_64'
+          if (-not (Test-Path "$root\lib\pkgconfig\gobject-2.0.pc")) {
+            Get-ChildItem C:\gst -Directory -Recurse -Depth 3 | ForEach-Object FullName
+            throw "GStreamer není v $root"
+          }
+          if (-not (Test-Path "$root\bin\pkg-config.exe")) {
+            choco install pkgconfiglite -y --no-progress
+          }
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root\" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$root\lib\pkgconfig" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: Verze do Cargo.toml / Cargo.lock
         shell: bash
         run: |
@@ -266,6 +358,19 @@ jobs:
           R="target/$TARGET/release"
           mkdir -p dist/Telson
           cp -a "$R/telson.exe" dist/Telson/
+          # 1) GStreamer: knihovny + pluginy vedle telson.exe (Servo hledá pluginy
+          #    ve složce programu). Na čisté instalaci nemá být nutné nic doinstalovat.
+          GST="$(cygpath -u "$GSTREAMER_1_0_ROOT_MSVC_X86_64")"
+          cp -a "$GST"/bin/*.dll dist/Telson/
+          cp -a "$GST"/lib/gstreamer-1.0/*.dll dist/Telson/
+          echo "GStreamer: $(ls "$GST"/bin/*.dll | wc -l) knihoven, $(ls "$GST"/lib/gstreamer-1.0/*.dll | wc -l) pluginů"
+          # 2) ANGLE ze Serva (mozangle: libEGL.dll, libGLESv2.dll) – když je má i CEF,
+          #    přepíše je níž verze z CEF (stejné názvy, ve složce může být jen jedna).
+          for f in libEGL.dll libGLESv2.dll; do
+            found=$(find "$R/build" -name "$f" -path '*mozangle*' 2>/dev/null | head -n1 || true)
+            if [ -n "$found" ]; then cp -a "$found" dist/Telson/; echo "ANGLE (mozangle): $found"; fi
+          done
+          # 3) CEF (Blink)
           CEF_DIR=""
           for d in "$R" target/release; do
             [ -f "$d/libcef.dll" ] && { CEF_DIR="$d"; break; }
@@ -276,14 +381,31 @@ jobs:
           for f in "$CEF_DIR"/*.dll "$CEF_DIR"/*.pak "$CEF_DIR"/*.bin "$CEF_DIR"/*.dat "$CEF_DIR"/*.json "$CEF_DIR"/CREDITS.html; do
             [ -f "$f" ] && cp -a "$f" dist/Telson/
           done
+          echo "CEF: $CEF_DIR"
           [ -d "$CEF_DIR/locales" ] && cp -a "$CEF_DIR/locales" dist/Telson/
           rm -f dist/Telson/archive.json
+          du -sh dist/Telson
           cd dist
           7z a "Telson-$TARGET.zip" Telson
+      - name: Spuštění (--version)
+        shell: bash
+        run: |
+          set -u
+          rc=0
+          out=$(./dist/Telson/telson.exe --version 2>&1) || rc=$?
+          echo "telson.exe --version: $out (kód $rc)"
+          # 0xC0000135 (-1073741515) = chybí DLL
+          if [ $rc -ne 0 ] || [ "$out" != "Telson ${VERSION}" ]; then
+            echo "::error::Spuštění selhalo (kód $rc): $out"
+            exit 1
+          fi
       - name: Instalátor (Inno Setup)
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DVersion=$env:VERSION" packaging\windows\telson.iss
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DVersion=$env:VERSION" packaging\windows\telson.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc: kód $LASTEXITCODE" }
       - uses: actions/upload-artifact@v7
         with:
           name: windows

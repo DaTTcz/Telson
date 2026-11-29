@@ -13,6 +13,9 @@
 //! GUI je egui přes `egui_glow` nad stejným GL kontextem, který vytvoří Servo
 //! (`WindowRenderingContext`). Stejně to dělá servoshell, demo prohlížeč Serva.
 
+// Windows (vydání): bez okna konzole. Ve vývojovém sestavení konzole zůstává (výpisy).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[macro_use]
 mod i18n;
 mod audio;

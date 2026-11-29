@@ -74,11 +74,37 @@ pub struct FilePicker {
 }
 
 /// Domovská složka uživatele.
+#[cfg(not(windows))]
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
+#[cfg(windows)]
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\"))
+}
+
+/// Složka uživatele podle klíče `XDG_…` – na Windows pevné podsložky profilu
+/// (Plocha, Dokumenty… jsou `Desktop`, `Documents`… i v české verzi Windows).
+#[cfg(windows)]
+pub fn user_dir(key: &str) -> Option<PathBuf> {
+    let name = match key {
+        "XDG_DESKTOP_DIR" => "Desktop",
+        "XDG_DOCUMENTS_DIR" => "Documents",
+        "XDG_DOWNLOAD_DIR" => "Downloads",
+        "XDG_PICTURES_DIR" => "Pictures",
+        "XDG_MUSIC_DIR" => "Music",
+        "XDG_VIDEOS_DIR" => "Videos",
+        _ => return None,
+    };
+    let path = home().join(name);
+    path.is_dir().then_some(path)
+}
+
 /// Složka uživatele podle `~/.config/user-dirs.dirs` (např. `XDG_DOCUMENTS_DIR`).
+#[cfg(not(windows))]
 pub fn user_dir(key: &str) -> Option<PathBuf> {
     let home = home();
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -263,9 +289,20 @@ impl FilePicker {
                 places.push((name.to_string(), path));
             }
         }
+        // Windows: disky (C:\, D:\…).
+        #[cfg(windows)]
+        for letter in b'C'..=b'Z' {
+            let path = PathBuf::from(format!("{}:\\", letter as char));
+            if path.is_dir() {
+                places.push((format!("{}:", letter as char), path));
+            }
+        }
+        #[cfg(not(windows))]
         places.push((t("Počítač").to_string(), PathBuf::from("/")));
         // Připojené disky.
+        #[cfg(not(windows))]
         let user = std::env::var("USER").unwrap_or_default();
+        #[cfg(not(windows))]
         for base in [format!("/run/media/{user}"), format!("/media/{user}"), "/mnt".to_string()] {
             if let Ok(read) = std::fs::read_dir(&base) {
                 for item in read.flatten() {
@@ -376,7 +413,14 @@ impl FilePicker {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     for component in components {
+                                        // Windows: „C:“ a „\“ jako jedno tlačítko „C:\“.
+                                        if matches!(component, std::path::Component::RootDir) && path.has_root() {
+                                            continue;
+                                        }
                                         path.push(component);
+                                        if matches!(component, std::path::Component::Prefix(_)) {
+                                            path.push(std::path::MAIN_SEPARATOR_STR);
+                                        }
                                         let name = component.as_os_str().to_string_lossy().into_owned();
                                         let label = if name == "/" { "/".to_string() } else { name };
                                         let current = path == self.dir;

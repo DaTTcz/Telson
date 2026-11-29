@@ -104,7 +104,17 @@ pub struct Profiles {
     next_group_id: u64,
 }
 
-/// Kořenová složka s daty Telsonu (`$XDG_DATA_HOME/telson` nebo `~/.local/share/telson`).
+/// Kořenová složka s daty Telsonu (`$XDG_DATA_HOME/telson` nebo `~/.local/share/telson`;
+/// na Windows `%APPDATA%\Telson`).
+#[cfg(windows)]
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Telson")
+}
+
+#[cfg(not(windows))]
 pub fn data_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)

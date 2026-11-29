@@ -10,7 +10,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::ErrorKind;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::{Rc, Weak};
@@ -44,7 +43,7 @@ type Incoming = (u64, u64, FromHost);
 /// Jeden běžící proces se Servem.
 struct Host {
     generation: u64,
-    stream: RefCell<UnixStream>,
+    stream: RefCell<servo_ipc::Stream>,
     child: RefCell<Child>,
     /// Namapovaná sdílená paměť se snímky (cesta, mapa).
     shm: RefCell<Option<(PathBuf, Mmap)>>,
@@ -65,6 +64,12 @@ impl Host {
     fn read_frame(&self, path: &PathBuf, len: usize) -> Option<Vec<u8>> {
         let mut shm = self.shm.borrow_mut();
         if shm.as_ref().is_none_or(|(current, _)| current != path) {
+            // Starý soubor: proces se Servem ho už nepoužívá. Na Linuxu je smazaný,
+            // na Windows ho proces smazat nemohl, dokud ho máme namapovaný my.
+            if let Some((old, map)) = shm.take() {
+                drop(map);
+                let _ = std::fs::remove_file(old);
+            }
             let file = File::open(path).ok()?;
             // SAFETY: do souboru zapisuje jen proces se Servem a to jen mezi naším
             // potvrzením (FrameAck) a další zprávou Frame – teď nezapisuje.
@@ -80,16 +85,23 @@ impl Host {
         self.alive.set(false);
         let mut child = self.child.borrow_mut();
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        // Poslední snímek po skončení procesu (na Windows ho proces smazat nemohl).
+        let remove_shm = || {
+            if let Some((path, map)) = self.shm.borrow_mut().take() {
+                drop(map);
+                let _ = std::fs::remove_file(path);
+            }
+        };
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => return remove_shm(),
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20))
                 },
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return;
+                    return remove_shm();
                 },
             }
         }
@@ -219,24 +231,25 @@ impl ServoHosts {
     }
 
     fn spawn(&self, profile: &Profile, generation: u64) -> std::io::Result<Host> {
-        let socket = servo_ipc::runtime_dir().join(format!(
-            "telson-{}-servo-{}.sock",
-            std::process::id(),
-            profile.id
-        ));
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)?;
-        listener.set_nonblocking(true)?;
+        let listener =
+            servo_ipc::Listener::bind(&format!("telson-{}-servo-{}", std::process::id(), profile.id))?;
 
         let config_dir = crate::profiles::servo_profile_dir(profile)
             .map(PathBuf::into_os_string)
             .unwrap_or_else(|| "-".into());
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .arg(HOST_FLAG)
-            .arg(&socket)
+            .arg(listener.address())
             .arg(config_dir)
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            // Bez vlastního okna konzole.
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = command.spawn()?;
 
         // Výpisy procesu (chyby Serva, ovladačů…) označíme profilem, ať je jasné, odkud jsou.
         if let Some(stderr) = child.stderr.take() {
@@ -255,13 +268,12 @@ impl ServoHosts {
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let stream = loop {
             match listener.accept() {
-                Ok((stream, _)) => break stream,
+                Ok(stream) => break stream,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     let exited = child.try_wait()?.is_some();
                     if exited || Instant::now() > deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = std::fs::remove_file(&socket);
                         return Err(std::io::Error::new(
                             ErrorKind::TimedOut,
                             "proces se nepřipojil",
@@ -272,13 +284,11 @@ impl ServoHosts {
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = std::fs::remove_file(&socket);
                     return Err(error);
                 },
             }
         };
-        let _ = std::fs::remove_file(&socket);
-        stream.set_nonblocking(false)?;
+        drop(listener);
 
         // Čtení zpráv z procesu ve vlastním vlákně; o každé dáme vědět smyčce okna.
         let reader = stream.try_clone()?;

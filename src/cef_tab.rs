@@ -11,6 +11,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::raw::c_int;
+
+/// Typ nativního kurzoru v `on_cursor_change` (makra CEF neberou `#[cfg]` u parametrů).
+#[cfg(not(windows))]
+type CursorHandle = std::os::raw::c_ulong;
+#[cfg(windows)]
+type CursorHandle = cef::sys::HCURSOR;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -514,7 +520,7 @@ wrap_display_handler! {
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: std::os::raw::c_ulong,
+            _cursor: CursorHandle,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> c_int {
@@ -1875,10 +1881,28 @@ impl CefView {
             PhysicalKey::Unidentified(_) => 0,
         };
         // Na Linuxu CEF čeká jako nativní kód X11 keycode (= evdev scancode + 8).
+        #[cfg(not(windows))]
         let native_key_code = event
             .physical_key
             .to_scancode()
             .map(|code| code as c_int + 8)
+            .unwrap_or(0);
+        // Na Windows `lParam` zprávy WM_KEYDOWN/UP: počet opakování 1, scancode v bitech
+        // 16–23, rozšířená klávesa (0xE0..) bit 24, uvolnění bity 30–31.
+        #[cfg(windows)]
+        let native_key_code = event
+            .physical_key
+            .to_scancode()
+            .map(|code| {
+                let mut lparam: u32 = 1 | ((code & 0xFF) << 16);
+                if code & 0xFF00 != 0 {
+                    lparam |= 1 << 24;
+                }
+                if !pressed {
+                    lparam |= (1 << 30) | (1 << 31);
+                }
+                lparam as c_int
+            })
             .unwrap_or(0);
 
         let key = KeyEvent {

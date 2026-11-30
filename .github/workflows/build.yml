@@ -93,7 +93,7 @@ jobs:
       # pkg-config je v balíčku devel (jinak pkgconfiglite z Chocolatey).
       - name: GStreamer – mezipaměť
         id: gst
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: C:\gst
           key: gstreamer-msvc-x86_64-1.22.8
@@ -315,7 +315,7 @@ jobs:
       # pkg-config je v balíčku devel (jinak pkgconfiglite z Chocolatey).
       - name: GStreamer – mezipaměť
         id: gst
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: C:\gst
           key: gstreamer-msvc-x86_64-1.22.8
@@ -461,8 +461,15 @@ jobs:
           case "${{ matrix.package }}" in
             deb)
               export DEBIAN_FRONTEND=noninteractive
-              apt-get update
-              apt-get install -y --no-install-recommends ./pkg/*.deb ;;
+              # Zrcadla Ubuntu občas z runneru nejdou (timeout) – zkusit znovu,
+              # a když se index nestáhne, skončit hned s jasnou chybou.
+              for i in 1 2 3; do
+                apt-get -o Acquire::Retries=3 update 2>&1 | tee /tmp/apt.log
+                grep -qE '^(W: Failed to fetch|E: )' /tmp/apt.log || break
+                echo "apt-get update se nepovedl (pokus $i), čekám 30 s…"; sleep 30
+                [ $i = 3 ] && { echo "::error::Nedostupná zrcadla balíčků (síť runneru), nejde o chybu balíčku – spusť job znovu."; exit 1; }
+              done
+              apt-get -o Acquire::Retries=3 install -y --no-install-recommends ./pkg/*.deb ;;
             rpm)
               dnf install -y ./pkg/*.rpm ;;
           esac

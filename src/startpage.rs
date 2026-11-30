@@ -518,6 +518,7 @@ pub fn show(
     search_template: &str,
     style: TileStyle,
     content: StartContent,
+    card_transparency: u8,
     changed: &mut bool,
 ) -> Option<StartAction> {
     let mut action: Option<StartAction> = None;
@@ -538,7 +539,8 @@ pub fn show(
     if background.kind != BgKind::Theme {
         // Na obrázku / barvě: zkratky a karty s (skoro) neprůhledným podkladem, ať jsou čitelné.
         let panel = child.visuals().panel_fill;
-        child.visuals_mut().faint_bg_color = panel.gamma_multiply(0.86);
+        let opacity = 1.0 - f32::from(card_transparency.min(100)) / 100.0;
+        child.visuals_mut().faint_bg_color = panel.gamma_multiply(opacity);
     }
     egui::ScrollArea::vertical()
         .id_salt("telson_start_page")

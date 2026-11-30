@@ -4024,6 +4024,7 @@ impl Running {
                             &search_template,
                             settings.start_tiles,
                             settings.start_content,
+                            settings.start_card_transparency,
                             &mut start_pages_changed,
                         );
                     },

@@ -63,6 +63,9 @@ pub struct Settings {
     /// Co ukazovat na startovací stránce: zkratky, karty, nebo obojí (krok81).
     #[serde(default)]
     pub start_content: crate::startpage::StartContent,
+    /// Průhlednost podkladu karet, zkratek a vyhledávání na obrázku / barvě pozadí (0–80 %).
+    #[serde(default = "default_card_transparency")]
+    pub start_card_transparency: u8,
     /// Taby: uspávat neaktivní taby po `sleep_minutes` minutách (i připnuté?).
     #[serde(default = "yes")]
     pub sleep_tabs: bool,
@@ -175,6 +178,11 @@ fn default_sleep_minutes() -> u32 {
 
 fn default_history_days() -> u32 {
     90
+}
+
+/// Výchozí průhlednost karet na pozadí (dřív pevných 86 % neprůhlednosti).
+fn default_card_transparency() -> u8 {
+    14
 }
 
 fn default_clock_custom() -> String {
@@ -452,6 +460,7 @@ impl Default for Settings {
             start_search: true,
             start_tiles: Default::default(),
             start_content: Default::default(),
+            start_card_transparency: default_card_transparency(),
             sleep_tabs: true,
             sleep_minutes: default_sleep_minutes(),
             sleep_pinned: false,
@@ -1816,6 +1825,12 @@ fn start_page_page(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
                 .changed();
             ui.add_space(4.0);
             ui.weak(t("Karty (Datum, Rychlé poznámky…) se přidávají tlačítkem „+ Karta“ na startovací stránce, každý pohled má vlastní."));
+            ui.add_space(8.0);
+            ui.label(t("Průhlednost karet a zkratek"));
+            changed |= ui
+                .add(egui::Slider::new(&mut settings.start_card_transparency, 0..=80).suffix(" %"))
+                .changed();
+            ui.weak(t("Jen na obrázku nebo barvě pozadí. 0 % = neprůhledné."));
         });
     });
     changed

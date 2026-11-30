@@ -396,6 +396,8 @@
 "Pamatuje se posledních 25 zavřených tabů (Ctrl+Shift+T). Taby dočasných profilů ne." = "The last 25 closed tabs are remembered (Ctrl+Shift+T). Tabs of temporary profiles are not."
 
 # Start page
+"Průhlednost karet a zkratek" = "Card and shortcut transparency"
+"Jen na obrázku nebo barvě pozadí. 0 % = neprůhledné." = "Only on an image or colour background. 0 % = opaque."
 "Vzhled zkratek" = "Shortcut style"
 "Platí pro startovací stránky všech profilů a skupin." = "Applies to the start pages of all profiles and groups."
 "Co ukazovat" = "What to show"

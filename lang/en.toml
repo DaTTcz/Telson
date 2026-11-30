@@ -518,6 +518,8 @@
 "nepovedlo se" = "failed"
 
 # ---- Start page (startpage.rs) ---------------------------------------------------------
+"{name} · skupina" = "{name} · group"
+"Profily ve skupině:" = "Profiles in the group:"
 "Zkratky i karty" = "Shortcuts and cards"
 "Jen zkratky" = "Shortcuts only"
 "Jen karty" = "Cards only"

@@ -84,6 +84,9 @@ jobs:
     env:
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
       AWS_LC_SYS_PREBUILT_NASM: "1"
+      # Runner má Visual Studio 2026 (MSVC 14.52), jehož STL chce Clang 22+; libclang
+      # na runneru je starší a bindgen (mozangle, mozjs…) by spadl na STL1000.
+      BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
     steps:
       - uses: actions/checkout@v7
       # GStreamer MSVC (runtime + devel) – rozbalit MSI bez instalace (msiexec /a),
@@ -303,6 +306,9 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
       AWS_LC_SYS_PREBUILT_NASM: "1"
+      # Runner má Visual Studio 2026 (MSVC 14.52), jehož STL chce Clang 22+; libclang
+      # na runneru je starší a bindgen (mozangle, mozjs…) by spadl na STL1000.
+      BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
     steps:
       - uses: actions/checkout@v7
       # GStreamer MSVC (runtime + devel) – rozbalit MSI bez instalace (msiexec /a),

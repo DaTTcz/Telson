@@ -1217,6 +1217,10 @@ impl CefView {
         };
         let browser_settings = BrowserSettings {
             windowless_frame_rate: 60,
+            // Ve windowless režimu je výchozí pozadí stránky PRŮHLEDNÉ – stránky bez vlastního
+            // pozadí by pak měly tmavou plochu Telsonu pod tmavým textem. Bílá jako v jiných
+            // prohlížečích (ARGB).
+            background_color: 0xFFFF_FFFF,
             ..Default::default()
         };
 

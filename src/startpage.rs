@@ -340,6 +340,18 @@ fn short(text: &str, max: usize) -> String {
 }
 
 /// Přepínač pohledu nahoře (jako záložky skupin rychlých voleb ve Vivaldi).
+/// Popisek skupiny: profily, které do ní patří.
+fn group_members(ui: &mut egui::Ui, profiles: &Profiles, members: &[u64]) {
+    ui.weak(t("Profily ve skupině:"));
+    for profile in members.iter().filter_map(|id| profiles.get(*id)) {
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, profile.color32());
+            ui.label(profile.name.as_str());
+        });
+    }
+}
+
 fn view_pill(ui: &mut egui::Ui, label: &str, color: Option<egui::Color32>, selected: bool, enabled: bool) -> egui::Response {
     let mut text = egui::RichText::new(label);
     if let (Some(color), false) = (color, selected) {
@@ -547,15 +559,21 @@ pub fn show(
                 (View::Profile(p.id), name, Some(p.color32()), true)
             }))
             .chain(profiles.groups().iter().map(|g| {
-                (View::Group(g.id), format!("{} · skupina", g.name), Some(g.color32()), !g.members.is_empty())
+                (View::Group(g.id), tr!("{name} · skupina", name = g.name), Some(g.color32()), !g.members.is_empty())
             }))
             .collect();
             centered_row(ui, "pills", true, |ui| {
                 for (pill_view, name, color, enabled) in &pills {
-                    if view_pill(ui, name, *color, view == *pill_view, *enabled)
-                        .on_disabled_hover_text(t("Skupina zatím nemá žádné profily"))
-                        .clicked()
+                    let mut response = view_pill(ui, name, *color, view == *pill_view, *enabled)
+                        .on_disabled_hover_text(t("Skupina zatím nemá žádné profily"));
+                    // Skupina: po najetí myší ukázat její profily (barevná tečka + název).
+                    if let View::Group(id) = pill_view
+                        && let Some(group) = profiles.group(*id)
+                        && !group.members.is_empty()
                     {
+                        response = response.on_hover_ui(|ui| group_members(ui, profiles, &group.members));
+                    }
+                    if response.clicked() {
                         action = Some(StartAction::SwitchView(*pill_view));
                     }
                 }
@@ -1010,7 +1028,7 @@ fn view_name(profiles: &Profiles, view: View) -> String {
             .groups()
             .iter()
             .find(|g| g.id == id)
-            .map(|g| format!("{} · skupina", g.name))
+            .map(|g| tr!("{name} · skupina", name = g.name))
             .unwrap_or_default(),
     }
 }

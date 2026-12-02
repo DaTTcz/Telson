@@ -112,6 +112,34 @@ pub fn start_subprocess_or_continue() -> Result<CefStartup, i32> {
     Ok(CefStartup { args, app })
 }
 
+/// Windows: složka s CEF (`<program>\cef`), když v ní je `libcef.dll`. V balíčku je CEF
+/// v podsložce, protože má vlastní `libEGL.dll` / `libGLESv2.dll` (ANGLE) se stejným
+/// názvem jako ty, které potřebuje Servo vedle `telson.exe`. Ve vývojovém sestavení
+/// (cargo) leží CEF vedle programu → `None`.
+#[cfg(windows)]
+pub fn cef_dll_dir() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("cef");
+    dir.join("libcef.dll").is_file().then_some(dir)
+}
+
+/// Windows: přidá složku CEF k hledání knihoven (`SetDllDirectoryW`). `libcef.dll` je
+/// načítaná odloženě (`/DELAYLOAD` v build.rs), takže se najde až tady. Složka programu
+/// má při hledání dál přednost – Servo tak dostane své `libEGL.dll`, CEF si svoje bere
+/// ze své složky.
+#[cfg(windows)]
+pub fn use_cef_dll_dir() {
+    unsafe extern "system" {
+        fn SetDllDirectoryW(path: *const u16) -> i32;
+    }
+    if let Some(dir) = cef_dll_dir() {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            SetDllDirectoryW(wide.as_ptr());
+        }
+    }
+}
+
 /// Běžící CEF v hlavním procesu.
 pub struct CefEngine {
     _startup: CefStartup,
@@ -133,6 +161,16 @@ impl CefEngine {
             no_sandbox: 1,
             root_cache_path: CefString::from(cache_dir.to_string_lossy().as_ref()),
             ..Default::default()
+        };
+        // Windows: CEF v podsložce cef\ – zdroje (.pak, icudtl.dat) a jazyky odtud.
+        #[cfg(windows)]
+        let settings = match cef_dll_dir() {
+            Some(dir) => Settings {
+                resources_dir_path: CefString::from(dir.to_string_lossy().as_ref()),
+                locales_dir_path: CefString::from(dir.join("locales").to_string_lossy().as_ref()),
+                ..settings
+            },
+            None => settings,
         };
 
         let ok = initialize(

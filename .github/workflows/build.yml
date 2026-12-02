@@ -370,11 +370,13 @@ jobs:
           cp -a "$GST"/bin/*.dll dist/Telson/
           cp -a "$GST"/lib/gstreamer-1.0/*.dll dist/Telson/
           echo "GStreamer: $(ls "$GST"/bin/*.dll | wc -l) knihoven, $(ls "$GST"/lib/gstreamer-1.0/*.dll | wc -l) pluginů"
-          # 2) ANGLE ze Serva (mozangle: libEGL.dll, libGLESv2.dll) – když je má i CEF,
-          #    přepíše je níž verze z CEF (stejné názvy, ve složce může být jen jedna).
+          # 2) ANGLE ze Serva (mozangle: libEGL.dll, libGLESv2.dll) vedle telson.exe.
+          #    Servo (surfman) je načítá podle názvu ze složky programu; verze z CEF
+          #    mu nesedí ("egl function was not loaded"), proto je CEF v podsložce cef\.
           for f in libEGL.dll libGLESv2.dll; do
             found=$(find "$R/build" -name "$f" -path '*mozangle*' 2>/dev/null | head -n1 || true)
-            if [ -n "$found" ]; then cp -a "$found" dist/Telson/; echo "ANGLE (mozangle): $found"; fi
+            if [ -z "$found" ]; then echo "::error::Chybí $f z mozangle (ANGLE pro Servo)"; find "$R/build" -iname '*egl*.dll' -o -iname '*glesv2*.dll' | head; exit 1; fi
+            cp -a "$found" dist/Telson/; echo "ANGLE (mozangle): $found"
           done
           # 3) Běhová knihovna MSVC (msvcp140.dll, vcruntime140*.dll…) – na čistých
           #    Windows chybí. Přibalit vedle exe (app-local, Microsoft to povoluje), ať
@@ -385,7 +387,10 @@ jobs:
           if [ -z "$CRT" ]; then echo "::error::Nenalezena běhová knihovna MSVC (VC/Redist)"; exit 1; fi
           cp -a "$CRT"/*.dll dist/Telson/
           echo "MSVC CRT: $CRT"; ls "$CRT"
-          # 4) CEF (Blink) – poslední, ať jeho DLL vyhrají
+          # 4) CEF (Blink) do podsložky cef\ – vlastní libEGL/libGLESv2, které by se
+          #    jinak tloukly se Servem. telson.exe načítá libcef.dll odloženě
+          #    (/DELAYLOAD v build.rs) a předtím nastaví SetDllDirectory na cef\ (main.rs).
+          mkdir -p dist/Telson/cef
           CEF_DIR=""
           for d in "$R" target/release; do
             [ -f "$d/libcef.dll" ] && { CEF_DIR="$d"; break; }
@@ -394,11 +399,13 @@ jobs:
             CEF_DIR=$(dirname "$(find target -name libcef.dll -path '*release*' | head -n1)")
           fi
           for f in "$CEF_DIR"/*.dll "$CEF_DIR"/*.pak "$CEF_DIR"/*.bin "$CEF_DIR"/*.dat "$CEF_DIR"/*.json "$CEF_DIR"/CREDITS.html; do
-            [ -f "$f" ] && cp -a "$f" dist/Telson/
+            [ -f "$f" ] && cp -a "$f" dist/Telson/cef/
           done
           echo "CEF: $CEF_DIR"
-          [ -d "$CEF_DIR/locales" ] && cp -a "$CEF_DIR/locales" dist/Telson/
-          rm -f dist/Telson/archive.json
+          [ -d "$CEF_DIR/locales" ] && cp -a "$CEF_DIR/locales" dist/Telson/cef/
+          rm -f dist/Telson/cef/archive.json
+          # Kdyby se mezi DLL z $R dostaly i knihovny ANGLE ze Serva, v cef\ mají být ty z CEF.
+          ls dist/Telson/cef
           du -sh dist/Telson
           cd dist
           7z a "Telson-$TARGET.zip" Telson

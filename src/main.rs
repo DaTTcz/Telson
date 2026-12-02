@@ -699,6 +699,9 @@ fn main() {
 
     #[cfg(windows)]
     windows_diagnostics();
+    // CEF v podsložce cef\ (balíček pro Windows) – musí být před prvním voláním CEF.
+    #[cfg(windows)]
+    cef_tab::use_cef_dll_dir();
 
     // Telson spouští sám sebe jako proces se Servem pro jiný než výchozí profil.
     if servo_host::run_if_host() {

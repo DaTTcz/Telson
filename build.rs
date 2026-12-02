@@ -7,7 +7,7 @@
 //!
 //! Na Windows vloží do `telson.exe` ikonu (`assets/icon/telson.ico` – Průzkumník,
 //! zástupci, připnutí na hlavní panel) a údaje o programu (název, verze, autor –
-//! Vlastnosti souboru, Správce úloh).
+//! Vlastnosti souboru, Správce úloh) a `libcef.dll` načítá odloženě (`/DELAYLOAD`).
 
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -16,6 +16,10 @@ fn main() {
     }
     if target_os == "windows" {
         windows_resources();
+        // libcef.dll se načte až při prvním volání (ne při startu programu), aby ji
+        // main.rs stihl najít v podsložce cef\ (SetDllDirectory) – viz `cef_dll_dir()`.
+        println!("cargo::rustc-link-arg-bins=/DELAYLOAD:libcef.dll");
+        println!("cargo::rustc-link-arg-bins=delayimp.lib");
     }
 }
 

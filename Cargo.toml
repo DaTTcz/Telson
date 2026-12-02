@@ -58,6 +58,10 @@ egui_commonmark = { version = "0.23", default-features = false, features = ["pul
 
 # Servo je v debug režimu velmi pomalé – závislosti optimalizujeme naplno,
 # náš kód mírně (rychlá kompilace, ale žádné extrémně pomalé smyčky).
+[build-dependencies]
+# Ikona a údaje o programu v telson.exe (jen při sestavení pro Windows, viz build.rs).
+embed-resource = "3"
+
 [profile.dev]
 opt-level = 1
 

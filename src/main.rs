@@ -828,6 +828,55 @@ fn windows_diagnostics() {
             }
         }
     }
+    // Tvrdé pády (např. přístup do neplatné paměti v Servu nebo CEF) – kód a adresa
+    // do telson-pad.log, ať víme, že program spadl a ne že ho ukončil uživatel.
+    unsafe extern "system" {
+        fn SetUnhandledExceptionFilter(
+            filter: Option<unsafe extern "system" fn(*const ExceptionPointers) -> i32>,
+        ) -> *const std::ffi::c_void;
+    }
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        record: *const ExceptionRecord,
+        address: *const std::ffi::c_void,
+    }
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *const ExceptionRecord,
+        context: *const std::ffi::c_void,
+    }
+    unsafe extern "system" fn on_crash(info: *const ExceptionPointers) -> i32 {
+        let (code, address) = unsafe {
+            info.as_ref()
+                .and_then(|i| i.record.as_ref())
+                .map(|r| (r.code, r.address))
+                .unwrap_or((0, std::ptr::null()))
+        };
+        let dir = profiles::data_dir();
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("telson-pad.log"))
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                file,
+                "--- Telson {} · pid {} · TVRDÝ PÁD: výjimka 0x{code:08X} na adrese {address:?} · {:?}\n{}",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                std::env::args().skip(1).collect::<Vec<_>>(),
+                std::backtrace::Backtrace::force_capture(),
+            );
+        }
+        trace::mark(&format!("TVRDÝ PÁD 0x{code:08X}"));
+        0 // EXCEPTION_CONTINUE_SEARCH – dál jako dřív (Windows proces ukončí)
+    }
+    unsafe {
+        SetUnhandledExceptionFilter(Some(on_crash));
+    }
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let dir = profiles::data_dir();
@@ -893,6 +942,7 @@ fn load_icon() -> Option<Icon> {
 
 impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        trace::mark("exiting");
         if let App::Running(mut running) = std::mem::replace(self, App::Finished) {
             if let Some(splash) = running.splash.take() {
                 splash.close();
@@ -1164,6 +1214,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         match &event {
             WindowEvent::CloseRequested => {
+                trace::mark("CloseRequested – konec");
                 event_loop.exit();
                 return;
             },
@@ -1187,6 +1238,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 state.redraw();
                 if state.exit_requested {
+                    trace::mark("exit_requested – konec");
                     event_loop.exit();
                 }
                 return;
@@ -2174,6 +2226,7 @@ impl Running {
     }
 
     fn close_tab(&mut self, index: usize) {
+        trace::mark(&format!("close_tab {index} (z {})", self.tabs.len()));
         if index >= self.tabs.len() {
             return;
         }
@@ -2203,7 +2256,9 @@ impl Running {
             self.egui.painter.free_texture(id);
         }
         let was_active = index == self.active;
+        trace::mark("close_tab: zahazuji stránku");
         drop(tab);
+        trace::mark("close_tab: stránka zahozená");
         // Stoh, ve kterém zůstal jediný tab, se rozpustí.
         self.normalize_stacks();
 
@@ -2224,6 +2279,7 @@ impl Running {
                 .unwrap_or(0)
         };
         self.activate(new_active);
+        trace::mark("close_tab: hotovo");
     }
 
     /// Otevře stránku z tabu `index` v druhém jádře. Tab zůstane na svém místě,

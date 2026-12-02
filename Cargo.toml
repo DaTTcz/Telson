@@ -58,6 +58,12 @@ egui_commonmark = { version = "0.23", default-features = false, features = ["pul
 
 # Servo je v debug režimu velmi pomalé – závislosti optimalizujeme naplno,
 # náš kód mírně (rychlá kompilace, ale žádné extrémně pomalé smyčky).
+# Windows: Servo kreslí přes ANGLE (OpenGL ES nad Direct3D) místo WGL a sestaví si
+# vlastní libEGL.dll / libGLESv2.dll (mozangle build_dlls) – ty jdou vedle telson.exe,
+# CEF má své v podsložce cef\ (viz build.rs, cef_tab::use_cef_dll_dir).
+[target.'cfg(windows)'.dependencies]
+servo = { version = "=0.8.0", features = ["no-wgl"] }
+
 [build-dependencies]
 # Ikona a údaje o programu v telson.exe (jen při sestavení pro Windows, viz build.rs).
 embed-resource = "3"

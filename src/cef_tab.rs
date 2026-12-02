@@ -55,6 +55,29 @@ wrap_app! {
     struct TelsonCefApp;
 
     impl App {
+        // Windows: hlavní smyčka se zasekla uvnitř prvního do_message_loop_work, zatímco
+        // grafický proces Blinku visel při startu (ANGLE / Direct3D). Stránky Blinku
+        // kreslíme stejně z obrazu v paměti (on_paint), GPU proces nepotřebujeme –
+        // vypnout ho a kreslit softwarově.
+        fn on_before_command_line_processing(
+            &self,
+            process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let kind = process_type.map(|t| t.to_string()).unwrap_or_default();
+            crate::trace::mark(&format!("CEF příkazová řádka (proces „{kind}“)"));
+            #[cfg(windows)]
+            if kind.is_empty()
+                && let Some(command_line) = command_line
+            {
+                for switch in ["disable-gpu", "disable-gpu-compositing"] {
+                    command_line.append_switch(Some(&CefString::from(switch)));
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = command_line;
+        }
+
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
             Some(TelsonRenderProcessHandler::new())
         }

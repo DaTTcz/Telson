@@ -699,6 +699,7 @@ fn main() {
 
     #[cfg(windows)]
     windows_diagnostics();
+    startup_mark("main");
     // CEF v podsložce cef\ (balíček pro Windows) – musí být před prvním voláním CEF.
     #[cfg(windows)]
     cef_tab::use_cef_dll_dir();
@@ -789,13 +790,29 @@ fn windows_diagnostics() {
     unsafe extern "system" {
         fn AllocConsole() -> i32;
     }
-    let console = std::env::args().skip(1).any(|a| a == "--console")
-        || std::env::var_os("TELSON_CONSOLE").is_some();
+    unsafe extern "system" {
+        fn SetStdHandle(id: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    // Podprocesy (CEF: --type=…, Servo profilů) vlastní konzoli ani log nedostanou –
+    // výpisy procesů Serva přeposílá hlavní proces, CEF píše do cef.log.
+    let child = std::env::args()
+        .skip(1)
+        .any(|a| a.starts_with("--type=") || a == servo_ipc::HOST_FLAG);
+    let console = !child && std::env::args().skip(1).any(|a| a == "--console");
     if console {
-        // Podprocesy (CEF, Servo profilů) proměnnou zdědí a vypíší se do stejné konzole.
         unsafe {
-            std::env::set_var("TELSON_CONSOLE", "1");
             AllocConsole();
+        }
+    } else if !child {
+        // Bez konzole: výpisy (stderr) do %APPDATA%\Telson\telson.log (každé spuštění znovu).
+        let dir = profiles::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(file) = std::fs::File::create(dir.join("telson.log")) {
+            use std::os::windows::io::IntoRawHandle;
+            const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle());
+            }
         }
     }
     let default_hook = std::panic::take_hook();
@@ -826,6 +843,13 @@ fn windows_diagnostics() {
     }));
 }
 
+/// Značka průběhu spouštění do výpisu (s časem od startu) – kvůli ladění na Windows.
+fn startup_mark(stage: &str) {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    eprintln!("Telson [start {:>6} ms]: {stage}", start.elapsed().as_millis());
+}
+
 fn load_icon() -> Option<Icon> {
     let image = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
     let (w, h) = image.dimensions();
@@ -847,6 +871,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        startup_mark("resumed");
         let App::Initial { proxy, cef } = self else {
             return;
         };
@@ -912,6 +937,7 @@ impl ApplicationHandler<UserEvent> for App {
         egui.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         if let Some(splash) = &mut splash {
             splash.set_status(t("Spouštím Servo…"));
+            startup_mark("úvodní okno, GL kontext hotový");
             offscreen_ctx
                 .make_current()
                 .expect("Nepodařilo se aktivovat offscreen GL kontext");
@@ -931,6 +957,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = proxy.send_event(UserEvent::Downloads);
             });
         }
+        startup_mark("Servo (výchozí profil) spuštěné");
         let servo_hosts = ServoHosts::new(proxy);
 
         let mut running = Running {
@@ -993,6 +1020,7 @@ impl ApplicationHandler<UserEvent> for App {
                 .make_current()
                 .expect("Nepodařilo se aktivovat offscreen GL kontext");
         }
+        startup_mark("otevírám taby");
         // Po spuštění podle nastavení: obnovit taby z minula, nebo otevřít pohled
         // s domovskými stránkami.
         let opened = match running.settings.startup {
@@ -1006,6 +1034,7 @@ impl ApplicationHandler<UserEvent> for App {
             running.activate(0);
         }
 
+        startup_mark("taby otevřené, startuje smyčka");
         *self = App::Running(Box::new(running));
     }
 
@@ -1033,6 +1062,9 @@ impl ApplicationHandler<UserEvent> for App {
             };
             // Úvodní okno: doba se počítá od chvíle, kdy běží smyčka; pak ho zavřeme.
             if let Some(splash) = &mut state.splash {
+                if !splash.timer_started() {
+                    startup_mark("první průchod smyčkou");
+                }
                 splash.start_timer();
             }
             state.close_splash_if_due();
@@ -1866,6 +1898,7 @@ impl Running {
             return;
         }
         if let Some(splash) = self.splash.take() {
+            startup_mark("zavírám úvodní okno");
             splash.close();
             let _ = self.offscreen_ctx.make_current();
             self.window.set_visible(true);

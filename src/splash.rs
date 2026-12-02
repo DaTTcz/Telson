@@ -91,6 +91,11 @@ impl SplashWindow {
     }
 
     /// Smyčka událostí běží – od teď se počítá doba, po kterou je okno vidět.
+    /// Běží už odpočet (`start_timer`)?
+    pub fn timer_started(&self) -> bool {
+        self.shown.is_some()
+    }
+
     pub fn start_timer(&mut self) {
         if self.shown.is_none() {
             self.shown = Some(Instant::now());

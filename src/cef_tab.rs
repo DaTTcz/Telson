@@ -162,6 +162,12 @@ impl CefEngine {
             root_cache_path: CefString::from(cache_dir.to_string_lossy().as_ref()),
             ..Default::default()
         };
+        // Windows: výpis CEF do %APPDATA%\Telson\cef.log (vydání nemá konzoli).
+        #[cfg(windows)]
+        let settings = Settings {
+            log_file: CefString::from(crate::profiles::data_dir().join("cef.log").to_string_lossy().as_ref()),
+            ..settings
+        };
         // Windows: CEF v podsložce cef\ – zdroje (.pak, icudtl.dat) a jazyky odtud.
         #[cfg(windows)]
         let settings = match cef_dll_dir() {

@@ -376,7 +376,16 @@ jobs:
             found=$(find "$R/build" -name "$f" -path '*mozangle*' 2>/dev/null | head -n1 || true)
             if [ -n "$found" ]; then cp -a "$found" dist/Telson/; echo "ANGLE (mozangle): $found"; fi
           done
-          # 3) CEF (Blink)
+          # 3) Běhová knihovna MSVC (msvcp140.dll, vcruntime140*.dll…) – na čistých
+          #    Windows chybí. Přibalit vedle exe (app-local, Microsoft to povoluje), ať
+          #    nemusí uživatel instalovat Visual C++ Redistributable.
+          VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          VS="$(cygpath -u "$("$VSWHERE" -latest -products '*' -property installationPath | tr -d '\r')")"
+          CRT=$(ls -d "$VS"/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$CRT" ]; then echo "::error::Nenalezena běhová knihovna MSVC (VC/Redist)"; exit 1; fi
+          cp -a "$CRT"/*.dll dist/Telson/
+          echo "MSVC CRT: $CRT"; ls "$CRT"
+          # 4) CEF (Blink) – poslední, ať jeho DLL vyhrají
           CEF_DIR=""
           for d in "$R" target/release; do
             [ -f "$d/libcef.dll" ] && { CEF_DIR="$d"; break; }

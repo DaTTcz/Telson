@@ -1096,7 +1096,11 @@ impl ApplicationHandler<UserEvent> for App {
         if let App::Running(state) = self {
             loop_beat(4);
             // CEF potřebuje pravidelně dostat čas na svou práci.
-            let wait = if let Some(cef) = &state.cef {
+            // Windows (ladění): první do_message_loop_work se zasekne → CEF pumpujeme,
+            // jen když běží aspoň jeden tab s Blinkem. Servo tak naběhne i tak.
+            let cef_needed = !cfg!(windows)
+                || state.tabs.iter().any(|t| matches!(t.content, TabContent::Cef(_)));
+            let wait = if let Some(cef) = state.cef.as_ref().filter(|_| cef_needed) {
                 let first = state.splash.as_ref().is_some_and(|s| !s.timer_started());
                 if first {
                     startup_mark("první about_to_wait – pumpuji CEF");

@@ -697,6 +697,9 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    windows_diagnostics();
+
     // Telson spouští sám sebe jako proces se Servem pro jiný než výchozí profil.
     if servo_host::run_if_host() {
         return;
@@ -772,6 +775,52 @@ impl Running {
             cef.shutdown();
         }
     }
+}
+
+/// Windows: vydání nemá konzoli, takže chyby nejsou nikde vidět.
+/// * `telson.exe --console` (nebo proměnná `TELSON_CONSOLE`) otevře okno konzole
+///   s výpisy (`eprintln!`, chyby Serva a CEF).
+/// * Pád (panic) se vždy zapíše do `%APPDATA%\Telson\telson-pad.log`.
+#[cfg(windows)]
+fn windows_diagnostics() {
+    unsafe extern "system" {
+        fn AllocConsole() -> i32;
+    }
+    let console = std::env::args().skip(1).any(|a| a == "--console")
+        || std::env::var_os("TELSON_CONSOLE").is_some();
+    if console {
+        // Podprocesy (CEF, Servo profilů) proměnnou zdědí a vypíší se do stejné konzole.
+        unsafe {
+            std::env::set_var("TELSON_CONSOLE", "1");
+            AllocConsole();
+        }
+    }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = profiles::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("telson-pad.log"))
+        {
+            use std::io::Write;
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let _ = writeln!(
+                file,
+                "--- {} · Telson {} · pid {} · {:?}\n{info}\n{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                args,
+                std::backtrace::Backtrace::force_capture(),
+            );
+        }
+        default_hook(info);
+    }));
 }
 
 fn load_icon() -> Option<Icon> {

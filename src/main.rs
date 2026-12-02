@@ -18,6 +18,7 @@
 
 #[macro_use]
 mod i18n;
+mod trace;
 mod audio;
 mod backgrounds;
 mod bookmarks;
@@ -799,15 +800,27 @@ fn windows_diagnostics() {
         .skip(1)
         .any(|a| a.starts_with("--type=") || a == servo_ipc::HOST_FLAG);
     let console = !child && std::env::args().skip(1).any(|a| a == "--console");
+    // Podproces CEF (--type=gpu-process…): výpis do podproces-<typ>.log (kvůli pádům).
+    let cef_type = std::env::args()
+        .skip(1)
+        .find_map(|a| a.strip_prefix("--type=").map(str::to_string));
+    let log_name = match &cef_type {
+        Some(kind) => Some(format!(
+            "podproces-{}.log",
+            kind.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()
+        )),
+        None if !child => Some("telson.log".to_string()),
+        None => None,
+    };
     if console {
         unsafe {
             AllocConsole();
         }
-    } else if !child {
-        // Bez konzole: výpisy (stderr) do %APPDATA%\Telson\telson.log (každé spuštění znovu).
+    } else if let Some(log_name) = log_name {
+        // Bez konzole: výpisy (stderr) do %APPDATA%\Telson\<log> (každé spuštění znovu).
         let dir = profiles::data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        if let Ok(file) = std::fs::File::create(dir.join("telson.log")) {
+        if let Ok(file) = std::fs::File::create(dir.join(log_name)) {
             use std::os::windows::io::IntoRawHandle;
             const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
             unsafe {
@@ -845,9 +858,31 @@ fn windows_diagnostics() {
 
 /// Značka průběhu spouštění do výpisu (s časem od startu) – kvůli ladění na Windows.
 fn startup_mark(stage: &str) {
+    trace::mark(stage);
+}
+
+/// Ladění spouštění: prvních 30 s jednou za 2 s vypíše, kolik událostí smyčka zpracovala
+/// (1 = probuzení Serva, 2 = překreslení, 3 = jiné události okna, 4 = about_to_wait).
+fn loop_beat(kind: usize) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    eprintln!("Telson [start {:>6} ms]: {stage}", start.elapsed().as_millis());
+    COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+    let start = *START.get_or_init(Instant::now);
+    if start.elapsed() > Duration::from_secs(30) {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+        *last = Some(Instant::now());
+        let c: Vec<usize> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        startup_mark(&format!(
+            "smyčka: Servo {} · překreslení {} · okno {} · about_to_wait {}",
+            c[1], c[2], c[3], c[4]
+        ));
+    }
 }
 
 fn load_icon() -> Option<Icon> {
@@ -1039,9 +1074,15 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        trace::every("user_event", || format!("{event:?}"));
         if let App::Running(state) = self {
             match event {
-                UserEvent::WakeServo => state.servo.spin(),
+                UserEvent::WakeServo => {
+                    loop_beat(1);
+                    trace::every("servo.spin před", String::new);
+                    state.servo.spin();
+                    trace::every("servo.spin po", String::new);
+                },
                 UserEvent::ServoHost => {
                     state.servo_hosts.process();
                     state.window.request_redraw();
@@ -1053,9 +1094,18 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let App::Running(state) = self {
+            loop_beat(4);
             // CEF potřebuje pravidelně dostat čas na svou práci.
             let wait = if let Some(cef) = &state.cef {
+                let first = state.splash.as_ref().is_some_and(|s| !s.timer_started());
+                if first {
+                    startup_mark("první about_to_wait – pumpuji CEF");
+                }
                 cef.pump();
+                if first {
+                    startup_mark("CEF napumpován");
+                }
+                trace::every("cef.pump", String::new);
                 CEF_PUMP_INTERVAL
             } else {
                 Duration::from_secs(1)
@@ -1097,6 +1147,7 @@ impl ApplicationHandler<UserEvent> for App {
         let App::Running(state) = self else {
             return;
         };
+        loop_beat(if matches!(event, WindowEvent::RedrawRequested) { 2 } else { 3 });
         // Úvodní okno jen překreslujeme, jiné události se ho netýkají.
         if let Some(splash) = state.splash.as_mut().filter(|s| s.id() == id) {
             if matches!(event, WindowEvent::RedrawRequested) {
@@ -1201,6 +1252,7 @@ impl ApplicationHandler<UserEvent> for App {
 impl Running {
     /// Přepne na tab `index`. Stránky v ostatních tabech se skryjí.
     fn activate(&mut self, index: usize) {
+        trace::every("activate", || format!("tab {index}"));
         if index >= self.tabs.len() {
             return;
         }
@@ -1894,6 +1946,7 @@ impl Running {
 
     /// Zavře úvodní okno, když uplynula jeho nejkratší doba, a vykreslí hlavní okno.
     fn close_splash_if_due(&mut self) {
+        trace::every("close_splash_if_due", || format!("zbývá {:?}", self.splash.as_ref().map(|s| s.remaining())));
         if self.splash.as_ref().is_none_or(|s| !s.remaining().is_zero()) {
             return;
         }
@@ -1914,6 +1967,7 @@ impl Running {
 
     /// Otevře nový tab s baňkou podle `experimental`.
     fn open_tab_ex(&mut self, engine: Engine, url: Url, profile: u64, experimental: bool) -> bool {
+        trace::mark(&format!("open_tab {engine:?} {url} profil {profile}"));
         match self.create_content(engine, url.clone(), profile, experimental) {
             Some(content) => {
                 self.push_tab(content, profile, experimental);
@@ -2320,6 +2374,7 @@ impl Running {
     }
 
     fn redraw(&mut self) {
+    trace::every("redraw", String::new);
         self.sync_with_engines();
         self.record_history();
 

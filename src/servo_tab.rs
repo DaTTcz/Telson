@@ -52,6 +52,7 @@ impl EventLoopWaker for Waker {
     }
 
     fn wake(&self) {
+    crate::trace::every("Servo wake", String::new);
         let _ = self.0.send_event(UserEvent::WakeServo);
     }
 }
@@ -77,16 +78,19 @@ struct Delegate {
 
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _webview: WebView) {
+    crate::trace::every("Servo new_frame_ready", String::new);
         self.window.request_redraw();
     }
 
     // Při změnách stavu překreslíme GUI, aby lišta a taby ukazovaly aktuální údaje.
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+    crate::trace::mark(&format!("Servo load_status {status:?}"));
         self.audio.on_load_status(&webview, status);
         self.window.request_redraw();
     }
 
     fn show_console_message(&self, webview: WebView, _level: servo::ConsoleLogLevel, message: String) {
+    crate::trace::every("Servo console", || message.chars().take(200).collect());
         if self.audio.on_console_message(&webview, &message) {
             self.window.request_redraw();
         }
@@ -126,6 +130,7 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_crashed(&self, webview: WebView, reason: String, _backtrace: Option<String>) {
+    crate::trace::mark(&format!("Servo crashed: {reason}"));
         let url = webview.url().map(|u| u.to_string()).unwrap_or_else(|| "(bez adresy)".into());
         eprintln!("Telson (Servo): stránka {url} spadla: {reason}");
     }
@@ -215,6 +220,7 @@ impl ServoEngine {
         window: Rc<Window>,
         config_dir: Option<PathBuf>,
     ) -> Self {
+        crate::trace::mark("ServoEngine::new…");
         let servo = ServoBuilder::default()
             .opts(servo_opts(config_dir))
             .event_loop_waker(Box::new(Waker(proxy)))
@@ -264,11 +270,13 @@ impl ServoEngine {
 
     /// Nechá Servo zpracovat čekající práci. Volat při každé události smyčky.
     pub fn spin(&self) {
+    crate::trace::every("Servo spin_event_loop", String::new);
         self.servo.spin_event_loop();
     }
 
     /// Otevře novou stránku.
     pub fn open(&self, url: Url) -> ServoView {
+    crate::trace::mark(&format!("Servo open {url}"));
         let webview = WebViewBuilder::new(&self.servo, self.rendering_context.clone())
             .url(url)
             .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))

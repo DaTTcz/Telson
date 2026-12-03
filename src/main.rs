@@ -650,6 +650,10 @@ struct Running {
     sidebar_panel: Option<SidebarPanel>,
     /// Naposledy zavřené taby (pro „Znovu otevřít zavřený tab“) a jejich pozice.
     closed_tabs: Vec<(SessionTab, usize)>,
+    /// Obsah zavřených / vyměněných tabů, který se zahodí až na začátku dalšího snímku
+    /// s aktivním GL kontextem (jako servoshell: zavření jen odebere a překreslí,
+    /// uvolnění až v hlavní smyčce). Pády při zavření tabu se Servem.
+    retired: Vec<TabContent>,
     /// Kdy jsme naposledy hledali taby k uspání.
     last_sleep_check: Instant,
     /// Paměť procesů Telsonu (pro popisky tabů) a kdy se naposledy měřila.
@@ -701,6 +705,7 @@ fn main() {
     #[cfg(windows)]
     windows_diagnostics();
     startup_mark("main");
+    trace::start_watchdog();
     // CEF v podsložce cef\ (balíček pro Windows) – musí být před prvním voláním CEF.
     #[cfg(windows)]
     cef_tab::use_cef_dll_dir();
@@ -763,8 +768,10 @@ impl Running {
             servo_hosts,
             cef,
             tabs,
+            retired,
             ..
         } = self;
+        drop(retired);
         drop(tabs);
         // Procesy profilů se Servem ukončíme korektně (uloží cookies).
         drop(servo_hosts);
@@ -913,6 +920,7 @@ fn startup_mark(stage: &str) {
 /// Ladění spouštění: prvních 30 s jednou za 2 s vypíše, kolik událostí smyčka zpracovala
 /// (1 = probuzení Serva, 2 = překreslení, 3 = jiné události okna, 4 = about_to_wait).
 fn loop_beat(kind: usize) {
+    trace::beat();
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static COUNTS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
@@ -1074,6 +1082,7 @@ impl ApplicationHandler<UserEvent> for App {
             about_logo: None,
             sidebar_panel: None,
             closed_tabs: Vec::new(),
+            retired: Vec::new(),
             last_sleep_check: Instant::now(),
             memory: Default::default(),
             memory_sampled: None,
@@ -1499,10 +1508,7 @@ impl Running {
         let tab = &mut self.tabs[index];
         tab.ui = None;
         let old = std::mem::replace(&mut tab.content, TabContent::Sleeping(sleeping));
-        for id in old.texture_ids() {
-            self.egui.painter.free_texture(id);
-        }
-        drop(old);
+        self.retire(old);
         self.window.request_redraw();
     }
 
@@ -2225,6 +2231,29 @@ impl Running {
         }
     }
 
+    /// Odloží obsah tabu k zahození na začátek dalšího snímku a požádá o překreslení.
+    fn retire(&mut self, content: TabContent) {
+        self.retired.push(content);
+        self.window.request_redraw();
+    }
+
+    /// Zahodí odložený obsah tabů – volat jen s aktivním GL kontextem Serva.
+    fn drop_retired(&mut self) {
+        if self.retired.is_empty() {
+            return;
+        }
+        trace::mark(&format!("drop_retired: {}", self.retired.len()));
+        for content in std::mem::take(&mut self.retired) {
+            for id in content.texture_ids() {
+                self.egui.painter.free_texture(id);
+            }
+            let _ = self.offscreen_ctx.make_current();
+            drop(content);
+        }
+        let _ = self.offscreen_ctx.make_current();
+        trace::mark("drop_retired: hotovo");
+    }
+
     fn close_tab(&mut self, index: usize) {
         trace::mark(&format!("close_tab {index} (z {})", self.tabs.len()));
         if index >= self.tabs.len() {
@@ -2252,13 +2281,10 @@ impl Running {
         }
         // Zahozením stránky ji jádro zavře (Servo: poslední WebView, CEF: close_browser).
         let tab = self.tabs.remove(index);
-        for id in tab.content.texture_ids() {
-            self.egui.painter.free_texture(id);
-        }
         let was_active = index == self.active;
-        trace::mark("close_tab: zahazuji stránku");
-        drop(tab);
-        trace::mark("close_tab: stránka zahozená");
+        // Stránku i její textury uvolníme až v příštím snímku (`drop_retired`).
+        self.retire(tab.content);
+        trace::mark("close_tab: stránka odložena k zahození");
         // Stoh, ve kterém zůstal jediný tab, se rozpustí.
         self.normalize_stacks();
 
@@ -2340,10 +2366,7 @@ impl Running {
         tab.last_url = None;
         tab.ui = None;
         // Stará stránka se zahozením zavře; u CEF uvolníme i její texturu.
-        for id in old_content.texture_ids() {
-            self.egui.painter.free_texture(id);
-        }
-        drop(old_content);
+        self.retire(old_content);
         self.activate(index);
         true
     }
@@ -2492,6 +2515,7 @@ impl Running {
         self.offscreen_ctx
             .make_current()
             .expect("Nepodařilo se aktivovat GL kontext");
+        self.drop_retired();
 
         // Údaje pro lištu tabů (titulky se čtou mimo egui, ať se nepere o výpůjčky).
         // Jen taby aktuálního pohledu.
@@ -2540,7 +2564,11 @@ impl Running {
             self.memory = memory::sample(&pids, &renderers);
             self.memory_sampled = Some(Instant::now());
             // Servo si paměť stránek změří samo (přibližně) – výsledek přijde později.
-            if self.settings.servo_page_memory
+            // Na Windows měření paměti Serva vypnuté: najetí myší na tab (popisek s pamětí)
+            // končilo zaseknutím a pádem (3. 12.). Podezření na malloc_size_of Serva
+            // s alokátorem Windows.
+            if cfg!(not(windows))
+                && self.settings.servo_page_memory
                 && self.servo_memory_requested.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
             {
                 self.servo_memory_requested = Some(Instant::now());

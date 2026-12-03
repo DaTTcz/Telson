@@ -18,7 +18,7 @@
 
 #[macro_use]
 mod i18n;
-mod trace;
+mod instance;
 mod audio;
 mod backgrounds;
 mod bookmarks;
@@ -94,6 +94,8 @@ pub enum UserEvent {
     Downloads,
     /// Stránka Blinku chce překreslit (Windows – CEF na vlastním vlákně).
     WakeCef,
+    /// Další spuštění Telsonu poslalo adresy / chce okno do popředí (`instance.rs`).
+    Instance,
 }
 
 // ---- Taby ---------------------------------------------------------------------------------
@@ -711,7 +713,6 @@ fn main() {
 
     #[cfg(windows)]
     windows_diagnostics();
-    startup_mark("main");
     // CEF v podsložce cef\ (balíček pro Windows) – musí být před prvním voláním CEF.
     #[cfg(windows)]
     cef_tab::use_cef_dll_dir();
@@ -727,10 +728,14 @@ fn main() {
         Ok(startup) => startup,
         Err(code) => std::process::exit(code),
     };
-    // Hlídač smyčky (ladění) až tady: podprocesy CEF – hlavně zygote na Linuxu – musí
-    // zůstat jednovláknové, jinak se z nich nedají spouštět další procesy
-    // („Did not receive ping from zygote child“ → „GPU process isn't usable“).
-    trace::start_watchdog();
+    // Pozor: nic (vlákna apod.) nespouštět před `start_subprocess_or_continue()` –
+    // podprocesy CEF (zygote na Linuxu) musí zůstat jednovláknové.
+
+    // Jen jeden Telson nad stejnými daty: další spuštění předá své adresy běžícímu
+    // Telsonu (nové taby / okno do popředí) a skončí. Viz `instance.rs`.
+    if !instance::acquire() {
+        return;
+    }
 
     // Soubor .desktop a ikony – podle nich panel (Wayland) ukáže ikonu okna.
     desktop::register();
@@ -887,7 +892,6 @@ fn windows_diagnostics() {
                 std::backtrace::Backtrace::force_capture(),
             );
         }
-        trace::mark(&format!("TVRDÝ PÁD 0x{code:08X}"));
         0 // EXCEPTION_CONTINUE_SEARCH – dál jako dřív (Windows proces ukončí)
     }
     unsafe {
@@ -922,36 +926,6 @@ fn windows_diagnostics() {
     }));
 }
 
-/// Značka průběhu spouštění do výpisu (s časem od startu) – kvůli ladění na Windows.
-fn startup_mark(stage: &str) {
-    trace::mark(stage);
-}
-
-/// Ladění spouštění: prvních 30 s jednou za 2 s vypíše, kolik událostí smyčka zpracovala
-/// (1 = probuzení Serva, 2 = překreslení, 3 = jiné události okna, 4 = about_to_wait).
-fn loop_beat(kind: usize) {
-    trace::beat();
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNTS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    COUNTS[kind].fetch_add(1, Ordering::Relaxed);
-    let start = *START.get_or_init(Instant::now);
-    if start.elapsed() > Duration::from_secs(30) {
-        return;
-    }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-        *last = Some(Instant::now());
-        let c: Vec<usize> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-        startup_mark(&format!(
-            "smyčka: Servo {} · překreslení {} · okno {} · about_to_wait {}",
-            c[1], c[2], c[3], c[4]
-        ));
-    }
-}
-
 fn load_icon() -> Option<Icon> {
     let image = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
     let (w, h) = image.dimensions();
@@ -960,7 +934,6 @@ fn load_icon() -> Option<Icon> {
 
 impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        trace::mark("exiting");
         if let App::Running(mut running) = std::mem::replace(self, App::Finished) {
             if let Some(splash) = running.splash.take() {
                 splash.close();
@@ -974,7 +947,6 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        startup_mark("resumed");
         let App::Initial { proxy, cef } = self else {
             return;
         };
@@ -1040,7 +1012,6 @@ impl ApplicationHandler<UserEvent> for App {
         egui.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         if let Some(splash) = &mut splash {
             splash.set_status(t("Spouštím Servo…"));
-            startup_mark("úvodní okno, GL kontext hotový");
             offscreen_ctx
                 .make_current()
                 .expect("Nepodařilo se aktivovat offscreen GL kontext");
@@ -1067,7 +1038,13 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = proxy.send_event(UserEvent::WakeCef);
             });
         }
-        startup_mark("Servo (výchozí profil) spuštěné");
+        // Další spuštění Telsonu (odkaz z jiné aplikace, soubor, ikona).
+        {
+            let proxy = proxy.clone();
+            instance::start_listening(move || {
+                let _ = proxy.send_event(UserEvent::Instance);
+            });
+        }
         let servo_hosts = ServoHosts::new(proxy);
 
         let mut running = Running {
@@ -1131,7 +1108,6 @@ impl ApplicationHandler<UserEvent> for App {
                 .make_current()
                 .expect("Nepodařilo se aktivovat offscreen GL kontext");
         }
-        startup_mark("otevírám taby");
         // Po spuštění podle nastavení: obnovit taby z minula, nebo otevřít pohled
         // s domovskými stránkami.
         let opened = match running.settings.startup {
@@ -1144,57 +1120,41 @@ impl ApplicationHandler<UserEvent> for App {
             running.open_tab(Engine::Servo, home, DEFAULT_PROFILE);
             running.activate(0);
         }
+        // Adresy z příkazové řádky tohoto spuštění (odkaz, soubor HTML).
+        running.handle_instance_requests();
 
-        startup_mark("taby otevřené, startuje smyčka");
         *self = App::Running(Box::new(running));
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        trace::every("user_event", || format!("{event:?}"));
         if let App::Running(state) = self {
             match event {
                 UserEvent::WakeServo => {
-                    loop_beat(1);
-                    trace::every("servo.spin před", String::new);
                     state.servo.spin();
-                    trace::every("servo.spin po", String::new);
                 },
                 UserEvent::ServoHost => {
                     state.servo_hosts.process();
                     state.window.request_redraw();
                 },
                 UserEvent::Downloads | UserEvent::WakeCef => state.window.request_redraw(),
+                UserEvent::Instance => state.handle_instance_requests(),
             }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let App::Running(state) = self {
-            loop_beat(4);
-            // CEF potřebuje pravidelně dostat čas na svou práci.
-            // Windows (ladění): první do_message_loop_work se zasekne → CEF pumpujeme,
-            // jen když běží aspoň jeden tab s Blinkem. Servo tak naběhne i tak.
-            let cef_needed = !cfg!(windows)
-                || state.tabs.iter().any(|t| matches!(t.content, TabContent::Cef(_)));
-            let wait = if let Some(cef) = state.cef.as_ref().filter(|_| cef_needed) {
-                let first = state.splash.as_ref().is_some_and(|s| !s.timer_started());
-                if first {
-                    startup_mark("první about_to_wait – pumpuji CEF");
-                }
-                cef.pump();
-                if first {
-                    startup_mark("CEF napumpován");
-                }
-                trace::every("cef.pump", String::new);
-                CEF_PUMP_INTERVAL
-            } else {
-                Duration::from_secs(1)
+            // CEF potřebuje pravidelně dostat čas na svou práci (Linux). Na Windows běží
+            // na vlastním vlákně a o překreslení si řekne sám (`UserEvent::WakeCef`).
+            let wait = match state.cef.as_ref() {
+                Some(cef) if !cfg!(windows) => {
+                    cef.pump();
+                    CEF_PUMP_INTERVAL
+                },
+                _ => Duration::from_secs(1),
             };
             // Úvodní okno: doba se počítá od chvíle, kdy běží smyčka; pak ho zavřeme.
             if let Some(splash) = &mut state.splash {
-                if !splash.timer_started() {
-                    startup_mark("první průchod smyčkou");
-                }
                 splash.start_timer();
             }
             state.close_splash_if_due();
@@ -1232,7 +1192,6 @@ impl ApplicationHandler<UserEvent> for App {
         let App::Running(state) = self else {
             return;
         };
-        loop_beat(if matches!(event, WindowEvent::RedrawRequested) { 2 } else { 3 });
         // Úvodní okno jen překreslujeme, jiné události se ho netýkají.
         if let Some(splash) = state.splash.as_mut().filter(|s| s.id() == id) {
             if matches!(event, WindowEvent::RedrawRequested) {
@@ -1256,7 +1215,6 @@ impl ApplicationHandler<UserEvent> for App {
 
         match &event {
             WindowEvent::CloseRequested => {
-                trace::mark("CloseRequested – konec");
                 event_loop.exit();
                 return;
             },
@@ -1280,7 +1238,6 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 state.redraw();
                 if state.exit_requested {
-                    trace::mark("exit_requested – konec");
                     event_loop.exit();
                 }
                 return;
@@ -1350,7 +1307,6 @@ impl ApplicationHandler<UserEvent> for App {
 impl Running {
     /// Přepne na tab `index`. Stránky v ostatních tabech se skryjí.
     fn activate(&mut self, index: usize) {
-        trace::every("activate", || format!("tab {index}"));
         if index >= self.tabs.len() {
             return;
         }
@@ -2040,13 +1996,39 @@ impl Running {
     }
 
     /// Zavře úvodní okno, když uplynula jeho nejkratší doba, a vykreslí hlavní okno.
+    /// Žádosti dalších spuštění Telsonu (a adresy z vlastní příkazové řádky): adresy
+    /// otevře v nových tabech (Servo, profil aktivního tabu), bez adres jen vytáhne okno
+    /// do popředí.
+    fn handle_instance_requests(&mut self) {
+        let requests = instance::take_pending();
+        if requests.is_empty() {
+            return;
+        }
+        let profile = self.tabs.get(self.active).map_or(DEFAULT_PROFILE, |tab| tab.profile);
+        let mut from_other = false;
+        for request in requests {
+            from_other |= request.urls.is_empty();
+            for url in &request.urls {
+                if let Ok(url) = Url::parse(url) {
+                    self.open_tab(Engine::Servo, url, profile);
+                    from_other = true;
+                }
+            }
+        }
+        // Při vlastním spuštění se okno ukáže samo po úvodním okně.
+        if from_other && self.splash.is_none() {
+            self.window.set_minimized(false);
+            self.window.set_visible(true);
+            self.window.focus_window();
+        }
+        self.window.request_redraw();
+    }
+
     fn close_splash_if_due(&mut self) {
-        trace::every("close_splash_if_due", || format!("zbývá {:?}", self.splash.as_ref().map(|s| s.remaining())));
         if self.splash.as_ref().is_none_or(|s| !s.remaining().is_zero()) {
             return;
         }
         if let Some(splash) = self.splash.take() {
-            startup_mark("zavírám úvodní okno");
             splash.close();
             let _ = self.offscreen_ctx.make_current();
             self.window.set_visible(true);
@@ -2062,7 +2044,6 @@ impl Running {
 
     /// Otevře nový tab s baňkou podle `experimental`.
     fn open_tab_ex(&mut self, engine: Engine, url: Url, profile: u64, experimental: bool) -> bool {
-        trace::mark(&format!("open_tab {engine:?} {url} profil {profile}"));
         match self.create_content(engine, url.clone(), profile, experimental) {
             Some(content) => {
                 self.push_tab(content, profile, experimental);
@@ -2275,7 +2256,6 @@ impl Running {
         if self.retired.is_empty() {
             return;
         }
-        trace::mark(&format!("drop_retired: {}", self.retired.len()));
         for content in std::mem::take(&mut self.retired) {
             for id in content.texture_ids() {
                 self.egui.painter.free_texture(id);
@@ -2284,11 +2264,9 @@ impl Running {
             drop(content);
         }
         let _ = self.offscreen_ctx.make_current();
-        trace::mark("drop_retired: hotovo");
     }
 
     fn close_tab(&mut self, index: usize) {
-        trace::mark(&format!("close_tab {index} (z {})", self.tabs.len()));
         if index >= self.tabs.len() {
             return;
         }
@@ -2317,7 +2295,6 @@ impl Running {
         let was_active = index == self.active;
         // Stránku i její textury uvolníme až v příštím snímku (`drop_retired`).
         self.retire(tab.content);
-        trace::mark("close_tab: stránka odložena k zahození");
         // Stoh, ve kterém zůstal jediný tab, se rozpustí.
         self.normalize_stacks();
 
@@ -2338,7 +2315,6 @@ impl Running {
                 .unwrap_or(0)
         };
         self.activate(new_active);
-        trace::mark("close_tab: hotovo");
     }
 
     /// Otevře stránku z tabu `index` v druhém jádře. Tab zůstane na svém místě,
@@ -2490,7 +2466,6 @@ impl Running {
     }
 
     fn redraw(&mut self) {
-    trace::every("redraw", String::new);
         self.sync_with_engines();
         self.record_history();
 

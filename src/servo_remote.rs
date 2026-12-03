@@ -377,7 +377,6 @@ impl ServoHosts {
 
     /// Zpracuje zprávy od procesů. Volat po `UserEvent::ServoHost`.
     pub fn process(&mut self) {
-    crate::trace::every("ServoHosts::process", String::new);
         while let Ok((profile, generation, message)) = self.receiver.try_recv() {
             let Some(host) = self
                 .hosts

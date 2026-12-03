@@ -70,8 +70,10 @@ wrap_app! {
             process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
+            #[cfg(not(windows))]
+            let _ = (process_type, command_line);
+            #[cfg(windows)]
             let kind = process_type.map(|t| t.to_string()).unwrap_or_default();
-            crate::trace::mark(&format!("CEF příkazová řádka (proces „{kind}“)"));
             #[cfg(windows)]
             if kind.is_empty()
                 && let Some(command_line) = command_line
@@ -133,9 +135,7 @@ pub fn start_subprocess_or_continue() -> Result<CefStartup, i32> {
 
     let args = Args::new();
     let mut app = TelsonCefApp::new();
-    crate::trace::mark("CEF execute_process…");
     let code = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
-    crate::trace::mark(&format!("CEF execute_process = {code}"));
     if code >= 0 {
         // Jsme podproces CEF – ten si svou práci udělal v execute_process.
         return Err(code);
@@ -181,7 +181,6 @@ pub struct CefEngine {
 impl CefEngine {
     /// Inicializuje CEF. Při chybě vrátí `None` (Telson pak poběží jen se Servem).
     pub fn initialize(mut startup: CefStartup) -> Option<Self> {
-        crate::trace::mark("CEF initialize…");
         // Všechny složky profilů musí ležet uvnitř root_cache_path (požadavek CEF).
         let cache_dir = crate::profiles::cef_root_dir();
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -225,7 +224,6 @@ impl CefEngine {
             );
             return None;
         }
-        crate::trace::mark("CEF initialize hotovo");
         Some(Self {
             _startup: startup,
             contexts: RefCell::new(HashMap::new()),
@@ -234,7 +232,6 @@ impl CefEngine {
 
     /// Request context profilu (vytvoří se při prvním použití a pak se sdílí mezi taby).
     fn context_for(&self, profile: &crate::profiles::Profile) -> Option<RequestContext> {
-        crate::trace::mark(&format!("CEF context_for profil {}", profile.id));
         if let Some(context) = self.contexts.borrow().get(&profile.id) {
             return Some(context.clone());
         }
@@ -291,7 +288,6 @@ impl CefEngine {
         if cfg!(windows) {
             return;
         }
-        crate::trace::every("CEF do_message_loop_work", String::new);
         do_message_loop_work();
     }
 
@@ -659,7 +655,6 @@ wrap_render_handler! {
             width: c_int,
             height: c_int,
         ) {
-    crate::trace::every("CEF on_paint", String::new);
             if buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
@@ -1096,7 +1091,6 @@ wrap_load_handler! {
             can_go_back: c_int,
             can_go_forward: c_int,
         ) {
-    crate::trace::every("CEF on_loading_state_change", String::new);
             {
                 let mut state = self.h.state.borrow_mut();
                 state.loading = is_loading != 0;
@@ -1119,7 +1113,6 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-    crate::trace::every("CEF on_load_start", String::new);
             // Nová stránka v hlavním rámu: zvuk z té staré už nehraje.
             if frame.is_some_and(|f| f.is_main() != 0) {
                 self.h.state.borrow_mut().audio_frames.clear();
@@ -1127,7 +1120,6 @@ wrap_load_handler! {
         }
 
         fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: c_int) {
-    crate::trace::every("CEF on_load_end", String::new);
             // Skript, který hlídá přehrávání zvuku (v každém rámu – i ve vložených videích).
             if let Some(frame) = frame {
                 let code = CefString::from(crate::audio::DETECT_JS);
@@ -1146,7 +1138,6 @@ wrap_load_handler! {
             error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
         ) {
-    crate::trace::mark("CEF on_load_error");
             // Zrušené načítání (nová navigace, stažení souboru) není chyba.
             if error_code == Errorcode::ABORTED {
                 return;
@@ -1176,7 +1167,6 @@ wrap_request_handler! {
             error_code: c_int,
             error_string: Option<&CefString>,
         ) {
-    crate::trace::mark("CEF on_render_process_terminated");
             let url = self.h.state.borrow().url.clone().unwrap_or_else(|| "(bez adresy)".into());
             let reason = error_string.map(|t| t.to_string()).unwrap_or_default();
             eprintln!("Telson (Blink): stránka {url} spadla: {reason} (kód {error_code})");
@@ -1452,7 +1442,6 @@ pub struct CefView {
 
 impl CefView {
     fn new(url: &Url, window: Rc<Window>, mut context: Option<RequestContext>, profile: u64) -> Option<Self> {
-        crate::trace::mark(&format!("CefView::new {url} profil {profile}"));
         let size = window.inner_size();
         let state: Shared = Arc::new(LockedCell::new(PageState {
             profile,

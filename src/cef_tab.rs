@@ -6,9 +6,15 @@
 //! * Stránky se vykreslují „windowless“ (off-screen): CEF nám v `on_paint` pošle obraz
 //!   v paměti (BGRA). My si ho jen zkopírujeme a při kreslení nahrajeme do vlastní GL
 //!   textury – jen změněnou oblast a bez převodu barev (BGRA→RGBA prohodí GPU swizzlem).
-//! * Smyčku CEF pumpujeme sami (`external_message_pump`) voláním `do_message_loop_work()`.
+//! * Linux: smyčku CEF pumpujeme sami (`external_message_pump`) voláním `do_message_loop_work()`.
+//! * Windows: CEF běží na vlastním vlákně (`multi_threaded_message_loop`) – pumpování
+//!   z hlavního vlákna se na Windows zasekávalo. Obsluha CEF (handlery) pak běží na
+//!   vlákně CEF, proto je stav stránek chráněný společným zámkem (`page_lock`), stránky
+//!   a profily se zakládají na vlákně CEF (`run_on_ui`) a překreslení žádá `set_waker`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::collections::HashMap;
 use std::os::raw::c_int;
 
@@ -182,7 +188,8 @@ impl CefEngine {
 
         let settings = Settings {
             windowless_rendering_enabled: 1,
-            external_message_pump: 1,
+            external_message_pump: if cfg!(windows) { 0 } else { 1 },
+            multi_threaded_message_loop: if cfg!(windows) { 1 } else { 0 },
             // Sandbox na Linuxu vyžaduje setuid helper – pro vývoj ho vypínáme.
             no_sandbox: 1,
             root_cache_path: CefString::from(cache_dir.to_string_lossy().as_ref()),
@@ -246,15 +253,24 @@ impl CefEngine {
         };
         // Chromium zakládá profil na disku asynchronně a stránku (synchronně) lze
         // vytvořit až nad hotovým profilem – počkáme na `on_request_context_initialized`.
-        let ready = Rc::new(Cell::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
         let mut handler = TelsonRequestContextHandler::new(ready.clone());
-        let context = request_context_create_context(Some(&settings), Some(&mut handler))?;
+        // Windows: zakládá se na vlákně CEF (multi_threaded_message_loop).
+        let context = if cfg!(windows) {
+            run_on_ui(move || request_context_create_context(Some(&settings), Some(&mut handler)).map(SendBox))
+                .flatten()
+                .map(|b| b.0)?
+        } else {
+            request_context_create_context(Some(&settings), Some(&mut handler))?
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !ready.get() && std::time::Instant::now() < deadline {
-            do_message_loop_work();
+        while !ready.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            if !cfg!(windows) {
+                do_message_loop_work();
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if !ready.get() {
+        if !ready.load(Ordering::Acquire) {
             eprintln!("Telson: CEF – profil {} se nepřipravil včas.", profile.id);
             return None;
         }
@@ -271,7 +287,11 @@ impl CefEngine {
 
     /// Nechá CEF zpracovat čekající práci. Volat pravidelně (cca 100× za sekundu).
     pub fn pump(&self) {
-    crate::trace::every("CEF do_message_loop_work", String::new);
+        // Windows: CEF má vlastní vlákno se smyčkou, nepumpuje se.
+        if cfg!(windows) {
+            return;
+        }
+        crate::trace::every("CEF do_message_loop_work", String::new);
         do_message_loop_work();
     }
 
@@ -293,7 +313,9 @@ impl CefEngine {
     pub fn shutdown(self) {
         // Necháme CEF dokončit zavírání prohlížečů.
         for _ in 0..20 {
-            do_message_loop_work();
+            if !cfg!(windows) {
+                do_message_loop_work();
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         shutdown();
@@ -303,12 +325,12 @@ impl CefEngine {
 // Dá vědět, že je profil (request context) připravený.
 wrap_request_context_handler! {
     struct TelsonRequestContextHandler {
-        ready: Rc<Cell<bool>>,
+        ready: Arc<AtomicBool>,
     }
 
     impl RequestContextHandler {
         fn on_request_context_initialized(&self, _request_context: Option<&mut RequestContext>) {
-            self.ready.set(true);
+            self.ready.store(true, Ordering::Release);
         }
     }
 }
@@ -367,6 +389,9 @@ struct PageState {
     find_result: Option<(usize, usize)>,
     /// Výběr souborů (`<input type=file>`), na jehož výsledek stránka čeká.
     file_callback: Option<FileDialogCallback>,
+    /// Windows: poslední známé přiblížení (úroveň CEF). `zoom_level()` vrací správnou
+    /// hodnotu jen na vlákně CEF – čte se při změně stavu načítání a při nastavení.
+    zoom_level: f64,
 }
 
 thread_local! {
@@ -391,12 +416,176 @@ fn clipboard_get() -> Option<String> {
     CLIPBOARD.with_borrow_mut(|clipboard| clipboard.as_mut()?.get_text().ok())
 }
 
-type Shared = Rc<RefCell<PageState>>;
+// ---- Vlákna (Windows: CEF na vlastním vlákně) --------------------------------------------
+
+/// Společný zámek stavu všech stránek CEF. Je **vícenásobný** pro stejné vlákno (jako
+/// dřívější `RefCell` – vnořené čtení projde), mezi vlákny (hlavní × CEF) se čeká.
+/// Na Linuxu běží všechno v hlavním vlákně a zámek nic nestojí.
+struct PageLock {
+    owner: Mutex<(Option<std::thread::ThreadId>, usize)>,
+    free: Condvar,
+}
+
+static PAGE_LOCK: PageLock = PageLock {
+    owner: Mutex::new((None, 0)),
+    free: Condvar::new(),
+};
+
+/// Držení zámku `PAGE_LOCK`; uvolní se zahozením.
+struct PageLockToken;
+
+fn page_lock() -> PageLockToken {
+    let me = std::thread::current().id();
+    let mut owner = PAGE_LOCK.owner.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match owner.0 {
+            None => {
+                *owner = (Some(me), 1);
+                break;
+            },
+            Some(thread) if thread == me => {
+                owner.1 += 1;
+                break;
+            },
+            Some(_) => owner = PAGE_LOCK.free.wait(owner).unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+    PageLockToken
+}
+
+impl Drop for PageLockToken {
+    fn drop(&mut self) {
+        let mut owner = PAGE_LOCK.owner.lock().unwrap_or_else(|e| e.into_inner());
+        owner.1 = owner.1.saturating_sub(1);
+        if owner.1 == 0 {
+            owner.0 = None;
+            PAGE_LOCK.free.notify_all();
+        }
+    }
+}
+
+/// `RefCell` chráněný zámkem `PAGE_LOCK` – lze sdílet mezi hlavním vláknem a vláknem CEF.
+/// Typy CEF jsou počítané odkazy bezpečné pro vlákna; přístup k obsahu hlídá zámek.
+struct LockedCell<T> {
+    cell: RefCell<T>,
+}
+
+unsafe impl<T> Send for LockedCell<T> {}
+unsafe impl<T> Sync for LockedCell<T> {}
+
+/// Výpůjčka obsahu `LockedCell`. Pořadí polí: nejdřív se vrátí výpůjčka, pak zámek.
+struct Locked<R> {
+    value: R,
+    _lock: PageLockToken,
+}
+
+impl<R: std::ops::Deref> std::ops::Deref for Locked<R> {
+    type Target = R::Target;
+    fn deref(&self) -> &R::Target {
+        &self.value
+    }
+}
+
+impl<R: std::ops::DerefMut> std::ops::DerefMut for Locked<R> {
+    fn deref_mut(&mut self) -> &mut R::Target {
+        &mut self.value
+    }
+}
+
+impl<T> LockedCell<T> {
+    fn new(value: T) -> Self {
+        Self { cell: RefCell::new(value) }
+    }
+
+    fn borrow(&self) -> Locked<std::cell::Ref<'_, T>> {
+        let lock = page_lock();
+        Locked { value: self.cell.borrow(), _lock: lock }
+    }
+
+    fn borrow_mut(&self) -> Locked<std::cell::RefMut<'_, T>> {
+        let lock = page_lock();
+        Locked { value: self.cell.borrow_mut(), _lock: lock }
+    }
+}
+
+/// Globální proměnná chráněná zámkem (náhrada `thread_local!`, které by na Windows
+/// mělo pro vlákno CEF jinou kopii než pro hlavní vlákno).
+struct GlobalCell<T> {
+    cell: std::sync::LazyLock<RefCell<T>>,
+}
+
+unsafe impl<T> Sync for GlobalCell<T> {}
+
+impl<T> GlobalCell<T> {
+    const fn new(init: fn() -> RefCell<T>) -> Self {
+        Self { cell: std::sync::LazyLock::new(init) }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&RefCell<T>) -> R) -> R {
+        let _lock = page_lock();
+        f(&self.cell)
+    }
+}
+
+/// Obal hodnoty, kterou posíláme mezi vlákny (typy CEF nejsou v Rustu označené `Send`).
+struct SendBox<T>(T);
+unsafe impl<T> Send for SendBox<T> {}
+
+/// Práce pro vlákno CEF.
+struct UiJob(Box<dyn FnOnce()>);
+unsafe impl Send for UiJob {}
+
+wrap_task! {
+    struct TelsonUiTask {
+        job: Arc<Mutex<Option<UiJob>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let job = self.job.lock().ok().and_then(|mut job| job.take());
+            if let Some(job) = job {
+                (job.0)();
+            }
+        }
+    }
+}
+
+/// Spustí `f` na vlákně CEF (UI) a počká na výsledek (nejvýš 10 s).
+/// Volat jen bez držení zámku stránek (obsluha CEF ho může potřebovat).
+fn run_on_ui<T: 'static>(f: impl FnOnce() -> T + 'static) -> Option<T> {
+    let (sender, receiver) = std::sync::mpsc::channel::<SendBox<T>>();
+    let job = UiJob(Box::new(move || {
+        let _ = sender.send(SendBox(f()));
+    }));
+    let mut task = TelsonUiTask::new(Arc::new(Mutex::new(Some(job))));
+    if post_task(ThreadId::UI, Some(&mut task)) != 1 {
+        eprintln!("Telson: CEF – úlohu pro vlákno CEF se nepodařilo zařadit.");
+        return None;
+    }
+    match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(value) => Some(value.0),
+        Err(_) => {
+            eprintln!("Telson: CEF – vlákno CEF neodpovědělo do 10 s.");
+            None
+        },
+    }
+}
+
+/// Jak probudit hlavní smyčku z vlákna CEF (Windows). Nastaví `main` při spuštění.
+static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+pub fn set_waker(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKER.set(Box::new(wake));
+}
+
+type Shared = Arc<LockedCell<PageState>>;
 
 impl PageState {
     fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
+        } else if let Some(wake) = WAKER.get() {
+            wake();
         }
     }
 }
@@ -648,14 +837,12 @@ wrap_download_image_callback! {
 
 // ---- Stahování ------------------------------------------------------------------------------
 
-thread_local! {
-    /// Ovládání běžících stahování (pozastavit / pokračovat / zrušit) podle ID v CEF.
-    static DOWNLOAD_CALLBACKS: RefCell<std::collections::HashMap<u32, DownloadItemCallback>> =
-        RefCell::new(std::collections::HashMap::new());
-    /// Stahování, která uživatel zrušil – zrušíme je při další zprávě od CEF.
-    static DOWNLOAD_COMMANDS: RefCell<std::collections::HashMap<u32, DownloadCommand>> =
-        RefCell::new(std::collections::HashMap::new());
-}
+/// Ovládání běžících stahování (pozastavit / pokračovat / zrušit) podle ID v CEF.
+static DOWNLOAD_CALLBACKS: GlobalCell<HashMap<u32, DownloadItemCallback>> =
+    GlobalCell::new(|| RefCell::new(HashMap::new()));
+/// Stahování, která uživatel zrušil – zrušíme je při další zprávě od CEF.
+static DOWNLOAD_COMMANDS: GlobalCell<HashMap<u32, DownloadCommand>> =
+    GlobalCell::new(|| RefCell::new(HashMap::new()));
 
 /// Co udělat s běžícím stahováním.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -919,6 +1106,8 @@ wrap_load_handler! {
             }
             // Kolik je v historii stránek před a za aktuální (pro „na začátek / na konec“).
             if let Some(host) = browser.and_then(|b| b.host()) {
+                // Tady jsme na vlákně CEF – přiblížení je správné (nová stránka ho může vrátit).
+                self.h.state.borrow_mut().zoom_level = host.zoom_level();
                 let mut visitor = TelsonHistoryVisitor::new(self.h.clone());
                 host.navigation_entries(Some(&mut visitor), 0);
             }
@@ -1265,11 +1454,12 @@ impl CefView {
     fn new(url: &Url, window: Rc<Window>, mut context: Option<RequestContext>, profile: u64) -> Option<Self> {
         crate::trace::mark(&format!("CefView::new {url} profil {profile}"));
         let size = window.inner_size();
-        let state: Shared = Rc::new(RefCell::new(PageState {
+        let state: Shared = Arc::new(LockedCell::new(PageState {
             profile,
             scale: window.scale_factor() as f32,
             size_px: (size.width.max(1), size.height.max(1)),
-            window: Some(window),
+            // Windows: okno (`Rc`) nesmí do vlákna CEF – překreslení přes `set_waker`.
+            window: if cfg!(windows) { None } else { Some(window) },
             loading: true,
             ..Default::default()
         }));
@@ -1304,14 +1494,32 @@ impl CefView {
             ..Default::default()
         };
 
-        let browser = browser_host_create_browser_sync(
-            Some(&window_info),
-            Some(&mut client),
-            Some(&CefString::from(url.as_str())),
-            Some(&browser_settings),
-            None,
-            context.as_mut(),
-        );
+        let url_text = CefString::from(url.as_str());
+        let browser = if cfg!(windows) {
+            // Synchronně lze stránku vytvořit jen na vlákně CEF (multi_threaded_message_loop).
+            run_on_ui(move || {
+                browser_host_create_browser_sync(
+                    Some(&window_info),
+                    Some(&mut client),
+                    Some(&url_text),
+                    Some(&browser_settings),
+                    None,
+                    context.as_mut(),
+                )
+                .map(SendBox)
+            })
+            .flatten()
+            .map(|b| b.0)
+        } else {
+            browser_host_create_browser_sync(
+                Some(&window_info),
+                Some(&mut client),
+                Some(&url_text),
+                Some(&browser_settings),
+                None,
+                context.as_mut(),
+            )
+        };
         let Some(browser) = browser else {
             eprintln!("Telson: CEF stránku {url} nevytvořil.");
             return None;
@@ -1449,6 +1657,11 @@ impl CefView {
 
     /// Přiblížení stránky (1.0 = 100 %). CEF počítá „úroveň“: přiblížení = 1,2^úroveň.
     pub fn zoom(&self) -> f32 {
+        // Windows: CEF na vlastním vlákně – `zoom_level()` z hlavního vlákna neplatí,
+        // bereme poslední hodnotu zjištěnou na vlákně CEF / nastavenou Telsonem.
+        if cfg!(windows) {
+            return 1.2_f64.powf(self.state.borrow().zoom_level) as f32;
+        }
         self.host().map(|host| 1.2_f64.powf(host.zoom_level()) as f32).unwrap_or(1.0)
     }
 
@@ -1480,8 +1693,10 @@ impl CefView {
     }
 
     pub fn set_zoom(&self, zoom: f32) {
+        let level = (zoom.max(0.1) as f64).ln() / 1.2_f64.ln();
+        self.state.borrow_mut().zoom_level = level;
         if let Some(host) = self.host() {
-            host.set_zoom_level((zoom.max(0.1) as f64).ln() / 1.2_f64.ln());
+            host.set_zoom_level(level);
         }
     }
 

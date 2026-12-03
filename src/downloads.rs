@@ -8,7 +8,6 @@
 //! (`start_http`, vlastní vlákno). Bez cookies Serva: soubory za přihlášením tak nejdou.
 //! Až Servo stahování dostane, nahradíme to jeho podporou.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -84,23 +83,22 @@ pub struct DownloadEvent {
     pub state: DownloadState,
 }
 
-thread_local! {
-    /// Události od jader (obsluha CEF běží v hlavním vlákně).
-    static EVENTS: RefCell<Vec<DownloadEvent>> = const { RefCell::new(Vec::new()) };
-    /// Složka, do které se stahuje (nastavení).
-    static DIRECTORY: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
+/// Složka, do které se stahuje (nastavení). Globální – na Windows ji čte i vlákno CEF.
+static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Událost od jádra. Na Windows volá obsluha CEF z vlastního vlákna (multi_threaded_message_loop),
+/// proto rovnou do sdílené fronty.
 pub fn push_event(event: DownloadEvent) {
-    EVENTS.with(|events| events.borrow_mut().push(event));
+    if let Ok(mut shared) = SHARED_EVENTS.lock() {
+        shared.push(event);
+    }
+    if let Some(wake) = WAKER.get() {
+        wake();
+    }
 }
 
 fn take_events() -> Vec<DownloadEvent> {
-    let mut events = EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
-    if let Ok(mut shared) = SHARED_EVENTS.lock() {
-        events.append(&mut shared);
-    }
-    events
+    SHARED_EVENTS.lock().map(|mut shared| std::mem::take(&mut *shared)).unwrap_or_default()
 }
 
 // ---- Stahování za Servo (Telson stahuje sám) -------------------------------------------------
@@ -414,12 +412,14 @@ fn start_http_inner(url: String, referer: Option<String>, profile: u64, target: 
 
 /// Nastaví složku pro stahování (z nastavení).
 pub fn set_directory(directory: PathBuf) {
-    DIRECTORY.with(|d| *d.borrow_mut() = Some(directory));
+    if let Ok(mut d) = DIRECTORY.lock() {
+        *d = Some(directory);
+    }
 }
 
 /// Složka pro stahování: z nastavení, jinak systémová (XDG_DOWNLOAD_DIR), jinak ~/Stažené.
 pub fn directory() -> PathBuf {
-    DIRECTORY.with(|d| d.borrow().clone()).unwrap_or_else(default_directory)
+    DIRECTORY.lock().ok().and_then(|d| d.clone()).unwrap_or_else(default_directory)
 }
 
 /// Systémová složka pro stahování (Windows: `%USERPROFILE%\Downloads`).

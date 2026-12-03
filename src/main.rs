@@ -92,6 +92,8 @@ pub enum UserEvent {
     ServoHost,
     /// Průběh stahování (stahuje Telson za Servo).
     Downloads,
+    /// Stránka Blinku chce překreslit (Windows – CEF na vlastním vlákně).
+    WakeCef,
 }
 
 // ---- Taby ---------------------------------------------------------------------------------
@@ -600,6 +602,11 @@ enum TabAction {
 
 // ---- Aplikace -----------------------------------------------------------------------------
 
+/// Paměť v popiscích tabů (měření procesů i stránek Serva) – zatím vypnuté.
+/// 3. 12. 2026: na Windows měření paměti Serva shazovalo Telson (najetí na tab),
+/// na Linuxu dělalo potíže taky (přetečení v Servu). Odloženo do NAPADY.md.
+const MEMORY_IN_TAB_TIPS: bool = false;
+
 struct Running {
     window: Rc<Window>,
     window_ctx: Rc<WindowRenderingContext>,
@@ -705,7 +712,6 @@ fn main() {
     #[cfg(windows)]
     windows_diagnostics();
     startup_mark("main");
-    trace::start_watchdog();
     // CEF v podsložce cef\ (balíček pro Windows) – musí být před prvním voláním CEF.
     #[cfg(windows)]
     cef_tab::use_cef_dll_dir();
@@ -721,6 +727,10 @@ fn main() {
         Ok(startup) => startup,
         Err(code) => std::process::exit(code),
     };
+    // Hlídač smyčky (ladění) až tady: podprocesy CEF – hlavně zygote na Linuxu – musí
+    // zůstat jednovláknové, jinak se z nich nedají spouštět další procesy
+    // („Did not receive ping from zygote child“ → „GPU process isn't usable“).
+    trace::start_watchdog();
 
     // Soubor .desktop a ikony – podle nich panel (Wayland) ukáže ikonu okna.
     desktop::register();
@@ -1050,6 +1060,13 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = proxy.send_event(UserEvent::Downloads);
             });
         }
+        // Windows: obsluha CEF běží na vlákně CEF a překreslení žádá přes smyčku událostí.
+        {
+            let proxy = proxy.clone();
+            cef_tab::set_waker(move || {
+                let _ = proxy.send_event(UserEvent::WakeCef);
+            });
+        }
         startup_mark("Servo (výchozí profil) spuštěné");
         let servo_hosts = ServoHosts::new(proxy);
 
@@ -1146,7 +1163,7 @@ impl ApplicationHandler<UserEvent> for App {
                     state.servo_hosts.process();
                     state.window.request_redraw();
                 },
-                UserEvent::Downloads => state.window.request_redraw(),
+                UserEvent::Downloads | UserEvent::WakeCef => state.window.request_redraw(),
             }
         }
     }
@@ -1200,7 +1217,12 @@ impl ApplicationHandler<UserEvent> for App {
                 state.sleep_idle_tabs();
             }
             // Hodiny ve stavovém řádku: překreslit, když se změní jejich text.
-            if state.settings.show_status_bar && state.clock_text != settings::clock_text(&state.settings) {
+            // Během úvodního okna ne: `clock_text` se nastavuje až v `redraw()`, který se
+            // zatím nevolá – text by se lišil pořád a smyčka by se točila naprázdno.
+            if state.splash.is_none()
+                && state.settings.show_status_bar
+                && state.clock_text != settings::clock_text(&state.settings)
+            {
                 state.window.request_redraw();
             }
         }
@@ -1218,6 +1240,17 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = state.offscreen_ctx.make_current();
             }
             return;
+        }
+        // Hlavní okno během úvodního okna: překreslení zahodíme hned, bez `servo.spin()`.
+        // Jinak vznikla smyčka naprázdno: spin → Servo hlásí nový snímek → request_redraw
+        // → RedrawRequested → spin…, desítky tisíc kol za sekundu. Servo se mezitím
+        // točí přes `UserEvent::WakeServo`; po zavření úvodního okna `close_splash_if_due`
+        // samo požádá o překreslení.
+        if state.splash.is_some() && matches!(event, WindowEvent::RedrawRequested) {
+            state.close_splash_if_due();
+            if state.splash.is_some() {
+                return;
+            }
         }
         state.servo.spin();
 
@@ -2549,7 +2582,7 @@ impl Running {
                 .collect();
         // Paměť procesů – měříme jen, když je vidět popisek tabu (myš nad tabem), a pak
         // nejvýš jednou za pár sekund. Jinak měření nic nestojí.
-        if self.tab_hovered && self.memory_sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+        if MEMORY_IN_TAB_TIPS && self.tab_hovered && self.memory_sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             let pids: Vec<u32> = self.servo_hosts.pids().into_iter().map(|(_, pid)| pid).collect();
             let mut renderers: Vec<u32> = self
                 .tabs
@@ -2564,11 +2597,7 @@ impl Running {
             self.memory = memory::sample(&pids, &renderers);
             self.memory_sampled = Some(Instant::now());
             // Servo si paměť stránek změří samo (přibližně) – výsledek přijde později.
-            // Na Windows měření paměti Serva vypnuté: najetí myší na tab (popisek s pamětí)
-            // končilo zaseknutím a pádem (3. 12.). Podezření na malloc_size_of Serva
-            // s alokátorem Windows.
-            if cfg!(not(windows))
-                && self.settings.servo_page_memory
+            if self.settings.servo_page_memory
                 && self.servo_memory_requested.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
             {
                 self.servo_memory_requested = Some(Instant::now());
@@ -2628,6 +2657,9 @@ impl Running {
                         (true, true) => tip.push_str(&format!("\n{}", t("Zvuk: hraje, ale je ztlumený"))),
                         (false, true) => tip.push_str(&format!("\n{}", t("Zvuk: ztlumený"))),
                         (false, false) => {},
+                    }
+                    if !MEMORY_IN_TAB_TIPS {
+                        return tip;
                     }
                     let memory = &self.memory;
                     // Servo: přibližná paměť stránky z jeho vlastního měření.

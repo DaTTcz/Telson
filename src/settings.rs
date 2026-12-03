@@ -1765,11 +1765,14 @@ fn tabs_page(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
                 .checkbox(&mut settings.tab_previews, t("Ukazovat náhled stránky"))
                 .changed();
             ui.weak(t("Náhled se pořídí, když od tabu odejdeš; uspaný tab si ho ponechá."));
-            ui.add_space(6.0);
-            changed |= ui
-                .checkbox(&mut settings.servo_page_memory, t("Měřit paměť stránek v Servu"))
-                .on_hover_text(t("Servo jednou za 15 s změří paměť svých stránek (přibližně). Blink ukazuje paměť procesu stránky vždy."))
-                .changed();
+            // Paměť v popiscích tabů je zatím vypnutá (3. 12., viz NAPADY.md).
+            if crate::MEMORY_IN_TAB_TIPS {
+                ui.add_space(6.0);
+                changed |= ui
+                    .checkbox(&mut settings.servo_page_memory, t("Měřit paměť stránek v Servu"))
+                    .on_hover_text(t("Servo jednou za 15 s změří paměť svých stránek (přibližně). Blink ukazuje paměť procesu stránky vždy."))
+                    .changed();
+            }
         });
     });
     section(ui, t("Stohy tabů"));

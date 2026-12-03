@@ -126,6 +126,8 @@ struct RemoteState {
     find: Option<(usize, usize)>,
     /// Odkazy ke stažení ze stránky.
     download_requests: Vec<String>,
+    /// Zprávy skriptu hesel (krok89).
+    password_messages: Vec<String>,
     /// Nový snímek čekající na nahrání do GPU (šířka, výška, RGBA).
     frame: Option<(u32, u32, Vec<u8>)>,
     /// Nová ikona čekající na nahrání do egui.
@@ -152,6 +154,7 @@ impl Default for RemoteState {
             scroll: None,
             find: None,
             download_requests: Vec::new(),
+            password_messages: Vec::new(),
             frame: None,
             favicon: None,
             control_events: Vec::new(),
@@ -457,6 +460,11 @@ impl ServoHosts {
                         state.borrow_mut().download_requests.push(url);
                     }
                 },
+                FromHost::PasswordMessage { view, message } => {
+                    if let Some(state) = lookup(&self.views, profile, view) {
+                        state.borrow_mut().password_messages.push(message);
+                    }
+                },
                 FromHost::Memory { per_url } => {
                     self.memory.insert(profile, per_url.into_iter().collect());
                 },
@@ -597,6 +605,16 @@ impl RemoteServoView {
     /// Odkazy ke stažení, na které uživatel ve stránce klikl (stáhne je Telson).
     pub fn take_download_requests(&self) -> Vec<String> {
         std::mem::take(&mut self.state.borrow_mut().download_requests)
+    }
+
+    /// Zprávy skriptu hesel (krok89).
+    pub fn take_password_messages(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().password_messages)
+    }
+
+    /// Spustí skript ve stránce (vyplnění hesla).
+    pub fn run_script(&self, code: String) {
+        self.send(ToHost::RunScript { view: self.id, code });
     }
 
     /// Posun a velikost stránky (pro posuvníky – Servo je nekreslí).

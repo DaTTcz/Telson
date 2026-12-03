@@ -482,6 +482,16 @@ impl ServoView {
         self.delegate.audio.take_downloads(self.webview.id())
     }
 
+    /// Zprávy skriptu hesel (krok89).
+    pub fn take_password_messages(&self) -> Vec<String> {
+        self.delegate.audio.take_password_messages(self.webview.id())
+    }
+
+    /// Spustí skript ve stránce (vyplnění hesla).
+    pub fn run_script(&self, code: String) {
+        self.webview.evaluate_javascript(code, |_| {});
+    }
+
     /// Posun a velikost stránky (pro posuvníky – Servo je nekreslí).
     pub fn scroll_info(&self) -> Option<crate::audio::ScrollInfo> {
         self.delegate.audio.scroll(self.webview.id())

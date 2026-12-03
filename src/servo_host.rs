@@ -488,6 +488,11 @@ impl HostRunning {
                     self.delegate.audio.find(webview, &text, forward, match_case, next);
                 }
             },
+            ToHost::RunScript { view, code } => {
+                if let Some(webview) = self.views.get(&view) {
+                    webview.evaluate_javascript(code, |_| {});
+                }
+            },
             ToHost::StopFind { view } => {
                 if let Some(webview) = self.views.get(&view) {
                     self.delegate.audio.stop_find(webview);
@@ -537,6 +542,21 @@ impl HostRunning {
             .collect();
         for (view, url) in requests {
             self.send(&FromHost::DownloadRequest { view, url });
+        }
+        // Zprávy skriptu hesel – vyřizuje hlavní okno (trezor je tam).
+        let messages: Vec<(ViewId, String)> = self
+            .views
+            .iter()
+            .flat_map(|(view, webview)| {
+                self.delegate
+                    .audio
+                    .take_password_messages(webview.id())
+                    .into_iter()
+                    .map(move |message| (*view, message))
+            })
+            .collect();
+        for (view, message) in messages {
+            self.send(&FromHost::PasswordMessage { view, message });
         }
         // Hotové měření paměti pošleme hlavnímu oknu.
         if let Some(per_url) = self.memory.take() {

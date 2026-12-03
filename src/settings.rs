@@ -116,6 +116,24 @@ pub struct Settings {
     /// Navíc systémové oznámení, když Telson není aktivní okno (u bubliny a rohu).
     #[serde(default)]
     pub download_notify_system_unfocused: bool,
+    /// Hesla (krok89, celý prohlížeč): nabízet uložení po přihlášení.
+    #[serde(default = "yes")]
+    pub passwords_offer_save: bool,
+    /// Nabízet uložené účty po kliknutí do pole.
+    #[serde(default = "yes")]
+    pub passwords_offer_fill: bool,
+    /// Zamknout trezor po tolika minutách nečinnosti (0 = jen při zavření Telsonu).
+    #[serde(default = "default_password_lock")]
+    pub passwords_lock_minutes: u32,
+    /// Smazat zkopírované heslo ze schránky po tolika sekundách (0 = nemazat).
+    #[serde(default = "default_password_clipboard")]
+    pub passwords_clipboard_seconds: u32,
+    /// Upozornit na přihlašování na stránce bez HTTPS.
+    #[serde(default = "yes")]
+    pub passwords_warn_http: bool,
+    /// Výchozí nastavení generátoru hesel.
+    #[serde(default)]
+    pub password_generator: crate::passwords::GeneratorOptions,
     /// Boční lišta: panely (v pořadí), strana, ozubené kolo.
     #[serde(default)]
     pub sidebar: SidebarLayout,
@@ -183,6 +201,14 @@ fn default_history_days() -> u32 {
 /// Výchozí průhlednost karet na pozadí (dřív pevných 86 % neprůhlednosti).
 fn default_card_transparency() -> u8 {
     14
+}
+
+fn default_password_lock() -> u32 {
+    15
+}
+
+fn default_password_clipboard() -> u32 {
+    30
 }
 
 fn default_clock_custom() -> String {
@@ -483,6 +509,12 @@ impl Default for Settings {
             download_notify_start: true,
             download_notify_done: true,
             download_notify_system_unfocused: false,
+            passwords_offer_save: true,
+            passwords_offer_fill: true,
+            passwords_lock_minutes: default_password_lock(),
+            passwords_clipboard_seconds: default_password_clipboard(),
+            passwords_warn_http: true,
+            password_generator: Default::default(),
             theme_mode: Default::default(),
             theme_light: default_theme_light(),
             theme_dark: default_theme_dark(),
@@ -499,10 +531,11 @@ fn store_path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        let settings: Self = std::fs::read(store_path())
+        let mut settings: Self = std::fs::read(store_path())
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        settings.sidebar.add_new_panels();
         publish_custom_engines(&settings.custom_engines);
         i18n::set_lang(Lang::parse(&settings.language));
         settings
@@ -950,6 +983,35 @@ pub struct SidebarLayout {
     pub panels: Vec<SidebarPanel>,
     pub right_side: bool,
     pub settings_button: bool,
+    /// Panely, které už uživatel zná (byly v Telsonu při posledním uložení). Panel
+    /// přidaný v nové verzi Telsonu se tak objeví v liště, i když má uložené vlastní pořadí;
+    /// panel, který uživatel skryl, zůstane skrytý. Chybí-li v souboru, je prázdné (ne
+    /// z `Default` – tam už jsou všechny panely a nový by se nepřidal).
+    #[serde(default)]
+    pub known: Vec<SidebarPanel>,
+}
+
+impl SidebarLayout {
+    /// Přidá na konec lišty panely, které v uloženém nastavení ještě nebyly.
+    fn add_new_panels(&mut self) {
+        // Starší nastavení bez `known` znalo panely, které jsou v liště nebo existovaly do kroku88.
+        if self.known.is_empty() {
+            self.known = vec![
+                SidebarPanel::Bookmarks,
+                SidebarPanel::Downloads,
+                SidebarPanel::History,
+                SidebarPanel::Notes,
+            ];
+        }
+        for panel in SidebarPanel::ALL {
+            if !self.known.contains(&panel) {
+                self.known.push(panel);
+                if !self.panels.contains(&panel) {
+                    self.panels.push(panel);
+                }
+            }
+        }
+    }
 }
 
 impl Default for SidebarLayout {
@@ -958,6 +1020,7 @@ impl Default for SidebarLayout {
             panels: SidebarPanel::ALL.to_vec(),
             right_side: false,
             settings_button: true,
+            known: SidebarPanel::ALL.to_vec(),
         }
     }
 }
@@ -1049,11 +1112,12 @@ pub enum SettingsPage {
     StartPage,
     Bookmarks,
     History,
+    Passwords,
     Profiles,
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 11] = [
+    const ALL: [SettingsPage; 12] = [
         SettingsPage::General,
         SettingsPage::Search,
         SettingsPage::Appearance,
@@ -1064,6 +1128,7 @@ impl SettingsPage {
         SettingsPage::StartPage,
         SettingsPage::Bookmarks,
         SettingsPage::History,
+        SettingsPage::Passwords,
         SettingsPage::Profiles,
     ];
 
@@ -1079,6 +1144,7 @@ impl SettingsPage {
             SettingsPage::StartPage => t("Startovací stránka"),
             SettingsPage::Bookmarks => t("Záložky"),
             SettingsPage::History => t("Historie"),
+            SettingsPage::Passwords => t("Hesla"),
             SettingsPage::Profiles => t("Profily a skupiny"),
         }
     }
@@ -1095,6 +1161,7 @@ impl SettingsPage {
             SettingsPage::StartPage => "startovaci-stranka",
             SettingsPage::Bookmarks => "zalozky",
             SettingsPage::History => "historie",
+            SettingsPage::Passwords => "hesla",
             SettingsPage::Profiles => "profily",
         }
     }
@@ -1112,6 +1179,7 @@ impl SettingsPage {
             SettingsPage::StartPage => (ToolIcon::Home, egui::Color32::from_rgb(0xf0, 0x9a, 0x2a)),
             SettingsPage::Bookmarks => (ToolIcon::Bookmark, egui::Color32::from_rgb(0xe5, 0xb8, 0x3a)),
             SettingsPage::History => (ToolIcon::History, egui::Color32::from_rgb(0x7e, 0xa6, 0xe0)),
+            SettingsPage::Passwords => (ToolIcon::Key, egui::Color32::from_rgb(0xd4, 0xa0, 0x3c)),
             SettingsPage::Profiles => (ToolIcon::User, egui::Color32::from_rgb(0x4a, 0x9e, 0xe8)),
         }
     }
@@ -1268,6 +1336,9 @@ pub fn show(
                         },
                         SettingsPage::History => {
                             outcome.settings_changed |= history_page(ui, settings, profiles, history);
+                        },
+                        SettingsPage::Passwords => {
+                            outcome.settings_changed |= crate::passwords::settings_page(ui, settings, profiles);
                         },
                         SettingsPage::Profiles => profiles_page(ui, profiles, tabs_per_profile, &mut outcome),
                     }

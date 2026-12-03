@@ -22,6 +22,10 @@ use crate::servo_ipc;
 pub struct Request {
     /// Adresy k otevření v nových tabech (soubory už jako `file://`). Prázdné = jen popředí.
     pub urls: Vec<String>,
+    /// Wayland: aktivační token od aplikace, která Telson spustila (`XDG_ACTIVATION_TOKEN`)
+    /// – bez něj KWin okno do popředí nepustí, jen ho zvýrazní v panelu.
+    #[serde(default)]
+    pub activation_token: Option<String>,
 }
 
 /// Žádosti, které čekají na zpracování v hlavní smyčce.
@@ -77,7 +81,10 @@ pub fn acquire() -> bool {
     else {
         return true; // zámek nejde vytvořit – raději spustit
     };
-    let request = Request { urls: args_urls() };
+    let request = Request {
+        urls: args_urls(),
+        activation_token: std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()),
+    };
     // Pár sekund zkoušet: po „Restartovat“ (aktualizace) se nový Telson spustí dřív,
     // než starý doběhne a zámek pustí – starý už pak zprávu nepřijme.
     for _ in 0..50 {
@@ -155,4 +162,79 @@ pub fn start_listening(wake: impl Fn() + Send + Sync + 'static) {
 /// Vybere čekající žádosti (hlavní smyčka).
 pub fn take_pending() -> Vec<Request> {
     std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Vytáhne okno do popředí. Na Waylandu s aktivačním tokenem přes `xdg_activation_v1`
+/// (winit to pro už otevřené okno neumí), jinak (X11, Windows, bez tokenu) `focus_window`.
+pub fn activate(window: &winit::window::Window, token: Option<&str>) {
+    #[cfg(target_os = "linux")]
+    if let Some(token) = token
+        && wayland_activate(window, token)
+    {
+        return;
+    }
+    let _ = token;
+    window.focus_window();
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_activate(window: &winit::window::Window, token: &str) -> bool {
+    use wayland_client::backend::{Backend, ObjectId};
+    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::{wl_registry, wl_surface::WlSurface};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::{self, XdgActivationV1};
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+    struct State;
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<XdgActivationV1, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &XdgActivationV1,
+            _: xdg_activation_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else {
+        return false;
+    };
+    let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) = (display.as_raw(), handle.as_raw())
+    else {
+        return false; // X11 – stačí focus_window
+    };
+    // Spojení s Waylandem sdílíme s winitem (stejný wl_display), vlastní fronta událostí.
+    let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+    let connection = Connection::from_backend(backend);
+    let Ok((globals, mut queue)) = registry_queue_init::<State>(&connection) else {
+        return false;
+    };
+    let qh = queue.handle();
+    let Ok(activation) = globals.bind::<XdgActivationV1, _, _>(&qh, 1..=1, ()) else {
+        return false; // kompozitor protokol nemá
+    };
+    let Ok(id) = (unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }) else {
+        return false;
+    };
+    let Ok(surface) = WlSurface::from_id(&connection, id) else {
+        return false;
+    };
+    activation.activate(token.to_string(), &surface);
+    activation.destroy();
+    let _ = queue.roundtrip(&mut State);
+    true
 }

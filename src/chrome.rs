@@ -83,14 +83,17 @@ pub enum SidebarPanel {
     Downloads,
     History,
     Notes,
+    /// Hesla (krok89) – procházení a úpravy uložených hesel.
+    Passwords,
 }
 
 impl SidebarPanel {
-    pub const ALL: [SidebarPanel; 4] = [
+    pub const ALL: [SidebarPanel; 5] = [
         SidebarPanel::Bookmarks,
         SidebarPanel::Downloads,
         SidebarPanel::History,
         SidebarPanel::Notes,
+        SidebarPanel::Passwords,
     ];
 
     fn icon(self) -> ToolIcon {
@@ -99,6 +102,7 @@ impl SidebarPanel {
             SidebarPanel::Downloads => ToolIcon::Download,
             SidebarPanel::History => ToolIcon::History,
             SidebarPanel::Notes => ToolIcon::Notes,
+            SidebarPanel::Passwords => ToolIcon::Key,
         }
     }
 
@@ -108,6 +112,7 @@ impl SidebarPanel {
             SidebarPanel::Downloads => t("Stahování"),
             SidebarPanel::History => t("Historie"),
             SidebarPanel::Notes => t("Poznámky"),
+            SidebarPanel::Passwords => t("Hesla"),
         }
     }
 }
@@ -767,6 +772,8 @@ pub enum ToolIcon {
     Wrench,
     /// Okno s pruhem vlevo (Boční lišta).
     Sidebar,
+    /// Klíč (Hesla).
+    Key,
 }
 
 /// Nakreslí ikonu do `rect` (asi 18 × 18 px uprostřed).
@@ -905,6 +912,15 @@ pub fn paint_tool_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, colo
             let thick = Stroke::new(3.0_f32, color);
             painter.line_segment([p(-7.0, 7.0), p(0.3, -0.3)], thick);
         },
+        ToolIcon::Key => {
+            // Kroužek vlevo nahoře, dřík šikmo dolů s dvěma zuby.
+            let ring = p(-4.0, -4.0);
+            painter.circle_stroke(ring, 4.5 * s, stroke);
+            painter.circle_filled(ring, 1.2 * s, color);
+            line(vec![p(-0.8, -0.8), p(8.0, 8.0)]);
+            line(vec![p(4.5, 4.5), p(2.3, 6.7)]);
+            line(vec![p(6.8, 6.8), p(4.8, 8.8)]);
+        },
         ToolIcon::Sidebar => {
             let frame = Rect::from_min_max(p(-9.0, -7.0), p(9.0, 7.0));
             painter.rect_stroke(frame, 1.5, stroke, egui::StrokeKind::Middle);
@@ -965,6 +981,14 @@ pub enum SmallIcon {
     Warning,
     /// Kruhová šipka (zkusit znovu).
     Retry,
+    /// Klíč (hesla).
+    Key,
+    /// Oko (ukázat heslo).
+    Eye,
+    /// Přeškrtnuté oko (skrýt heslo).
+    EyeOff,
+    /// Dva listy přes sebe (kopírovat).
+    Copy,
 }
 
 /// Nakreslí malou ikonu do `rect` (návrh v mřížce 16 × 16 kolem středu).
@@ -1111,6 +1135,32 @@ pub fn paint_small_icon(painter: &egui::Painter, rect: Rect, icon: SmallIcon, co
             let normal = Vec2::angled(to);
             line(vec![end - tangent * (3.0 * s) + normal * (2.2 * s), end, end - tangent * (3.0 * s) - normal * (2.2 * s)]);
         },
+        SmallIcon::Key => {
+            painter.circle_stroke(p(-3.5, -3.5), 3.2 * s, stroke);
+            line(vec![p(-1.2, -1.2), p(6.5, 6.5)]);
+            line(vec![p(3.0, 3.0), p(1.2, 4.8)]);
+            line(vec![p(5.0, 5.0), p(3.4, 6.6)]);
+        },
+        SmallIcon::Eye | SmallIcon::EyeOff => {
+            // Obrys oka ze dvou oblouků a zornice.
+            let upper: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let x = -7.0 + 14.0 * i as f32 / 16.0;
+                    p(x, -4.5 * (1.0 - (x / 7.0).powi(2)))
+                })
+                .collect();
+            let lower: Vec<egui::Pos2> = upper.iter().map(|q| egui::pos2(q.x, 2.0 * c.y - q.y)).collect();
+            line(upper);
+            line(lower);
+            painter.circle_stroke(c, 2.2 * s, stroke);
+            if icon == SmallIcon::EyeOff {
+                line(vec![p(-6.0, 6.0), p(6.0, -6.0)]);
+            }
+        },
+        SmallIcon::Copy => {
+            painter.rect_stroke(Rect::from_min_max(p(-2.5, -6.5), p(6.5, 3.5)), 1.5, stroke, egui::StrokeKind::Middle);
+            line(vec![p(-2.5, -2.5), p(-6.5, -2.5), p(-6.5, 6.5), p(2.5, 6.5), p(2.5, 3.5)]);
+        },
         SmallIcon::Warning => {
             closed(vec![p(0.0, -6.5), p(7.0, 6.0), p(-7.0, 6.0)]);
             line(vec![p(0.0, -2.0), p(0.0, 2.0)]);
@@ -1138,6 +1188,15 @@ pub fn paint_small_icon(painter: &egui::Painter, rect: Rect, icon: SmallIcon, co
             line(vec![p(0.5, -3.0), p(3.5, -6.0), p(6.5, -3.0)]);
         },
     }
+}
+
+/// Žlutá barva výstrahy (trojúhelník u varování).
+pub const WARNING_YELLOW: Color32 = Color32::from_rgb(0xf2, 0xc0, 0x2c);
+
+/// Žlutý výstražný trojúhelník jako prvek v řádku (16 × 16).
+pub fn warning_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+    paint_small_icon(ui.painter(), rect, SmallIcon::Warning, WARNING_YELLOW);
 }
 
 /// Malá ikona jako prvek v řádku (16 × 16, barva textu).

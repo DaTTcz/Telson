@@ -73,6 +73,8 @@ pub enum ToHost {
     },
     /// Konec hledání (zvýraznění zmizí).
     StopFind { view: ViewId },
+    /// Spustit skript ve stránce (vyplnění hesla – krok89).
+    RunScript { view: ViewId, code: String },
     /// Výsledek z menu, seznamu nebo dialogu, který stránka vyžádala.
     ControlResponse { view: ViewId, response: ControlResponse },
     /// Hlavní okno si snímek převzalo, další se může zapsat.
@@ -133,6 +135,8 @@ pub enum FromHost {
     Closed { view: ViewId },
     /// Uživatel ve stránce klikl na odkaz ke stažení (stáhne ho hlavní okno).
     DownloadRequest { view: ViewId, url: String },
+    /// Zpráva skriptu hesel (JSON) – krok89.
+    PasswordMessage { view: ViewId, message: String },
     /// Přibližná paměť stránek podle adresy (bajty).
     Memory { per_url: Vec<(String, u64)> },
     /// Proces skončil nebo spadl (posílá si hlavní okno samo, když se socket zavře).

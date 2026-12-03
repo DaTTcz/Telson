@@ -39,6 +39,7 @@ mod session;
 mod filepicker;
 mod history;
 mod notes;
+mod passwords;
 mod settings;
 mod splash;
 mod window_state;
@@ -447,6 +448,26 @@ impl Tab {
         }
     }
 
+    /// Zprávy skriptu hesel ze stránky tabu (krok89).
+    fn take_password_messages(&self) -> Vec<String> {
+        match &self.content {
+            TabContent::Servo(view) => view.take_password_messages(),
+            TabContent::ServoRemote(view) => view.take_password_messages(),
+            TabContent::Cef(view) => view.take_password_messages(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Spustí skript ve stránce tabu (vyplnění hesla).
+    fn run_script(&self, code: String) {
+        match &self.content {
+            TabContent::Servo(view) => view.run_script(code),
+            TabContent::ServoRemote(view) => view.run_script(code),
+            TabContent::Cef(view) => view.run_script(code),
+            _ => {},
+        }
+    }
+
     /// Hledání na stránce (Ctrl+F) v jádru tabu.
     fn find(&self, text: &str, forward: bool, match_case: bool, next: bool) {
         match &self.content {
@@ -757,6 +778,8 @@ fn main() {
         cef,
     };
     event_loop.run_app(&mut app).expect("Chyba ve smyčce událostí");
+    // Trezor hesel se při zavření Telsonu vždy zamkne (klíče z paměti pryč).
+    passwords::lock();
 
     // Aktualizace připravená k restartu (Nápověda › Zkontrolovat aktualizace).
     update::restart_if_pending();
@@ -1286,6 +1309,23 @@ impl ApplicationHandler<UserEvent> for App {
                     tab.mouse_button(button, ElementState::Released);
                 }
                 return;
+            }
+            // Nabídka hesel u pole (krok89) leží nad stránkou – klik a kolečko nad ní do
+            // stránky nepatří (jinak by se zaškrtlo, co je pod ní). Puštění tlačítka ano.
+            let over_password_popup = state
+                .egui
+                .egui_ctx
+                .pointer_latest_pos()
+                .is_some_and(passwords::popup_contains);
+            if over_password_popup {
+                match event {
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                    | WindowEvent::MouseWheel { .. } => return,
+                    _ => {},
+                }
             }
             match event {
                 WindowEvent::CursorMoved { position, .. } => tab.mouse_move(position, origin),
@@ -2006,8 +2046,10 @@ impl Running {
         }
         let profile = self.tabs.get(self.active).map_or(DEFAULT_PROFILE, |tab| tab.profile);
         let mut from_other = false;
+        let mut token = None;
         for request in requests {
             from_other |= request.urls.is_empty();
+            token = request.activation_token.or(token);
             for url in &request.urls {
                 if let Ok(url) = Url::parse(url) {
                     self.open_tab(Engine::Servo, url, profile);
@@ -2019,7 +2061,7 @@ impl Running {
         if from_other && self.splash.is_none() {
             self.window.set_minimized(false);
             self.window.set_visible(true);
-            self.window.focus_window();
+            instance::activate(&self.window, token.as_deref());
         }
         self.window.request_redraw();
     }
@@ -2292,6 +2334,7 @@ impl Running {
         }
         // Zahozením stránky ji jádro zavře (Servo: poslední WebView, CEF: close_browser).
         let tab = self.tabs.remove(index);
+        passwords::forget_tab(tab.id);
         let was_active = index == self.active;
         // Stránku i její textury uvolníme až v příštím snímku (`drop_retired`).
         self.retire(tab.content);
@@ -2481,6 +2524,8 @@ impl Running {
             .and_then(|id| self.profiles.get(id))
             .map(|p| p.color32());
         theme::apply(&ctx, &self.settings, accent);
+        // Hesla (krok89): zamčení trezoru po nečinnosti, mazání zkopírovaného hesla ze schránky.
+        passwords::tick(&ctx, &self.settings);
         let changed = self.servo.take_favicon_changes();
         for tab in &mut self.tabs {
             match &mut tab.content {
@@ -2885,6 +2930,14 @@ impl Running {
                 downloads::start_http(url, tab.url().map(|u| u.to_string()), tab.profile);
             }
         }
+        // Hesla (krok89): zprávy skriptu ze stránek (fokus v poli, odeslání formuláře).
+        for tab in &self.tabs {
+            let messages = tab.take_password_messages();
+            if !messages.is_empty() {
+                let temporary = self.profiles.get(tab.profile).is_some_and(|p| p.temporary);
+                passwords::page_messages(tab.id, tab.profile, temporary, tab.url().as_ref(), messages, &self.settings);
+            }
+        }
         let notify = self.settings.download_notify;
         let notify_on = notify != settings::DownloadNotify::Off;
         self.downloads.notify_start = notify_on && self.settings.download_notify_start;
@@ -2997,6 +3050,8 @@ impl Running {
         let flask_before = tab.experimental;
         let flask_tab_id = tab.id;
         let mut nav_action: Option<NavAction> = None;
+        // Hesla (krok89): skript k vyplnění z ikony klíče v adresním poli.
+        let mut password_fill: Option<String> = None;
         // Nový snímek z CEF nahrajeme do GPU ještě před kreslením GUI.
         match &mut tab.content {
             TabContent::Cef(view) => view.upload(&mut egui.painter),
@@ -3756,6 +3811,15 @@ impl Running {
                                                 t("Přidat stránku do záložek (i s profilem a jádrem)")
                                             })
                                         });
+                                        // Hesla (krok89): klíč, když má web uložená hesla.
+                                        let temporary = profiles.get(tab_profile).is_some_and(|p| p.temporary);
+                                        match passwords::key_button(ui, tab_profile, temporary, current_url.as_ref()) {
+                                            Some(passwords::PopupAction::Fill(script)) => password_fill = Some(script),
+                                            Some(passwords::PopupAction::Manage) => {
+                                                open_settings = Some(SettingsPage::Passwords);
+                                            },
+                                            None => {},
+                                        }
                                         if star.is_some_and(|star| star.clicked()) {
                                             match bookmark_id {
                                                 Some(id) => bookmark_ui.editing = Some(id),
@@ -4036,6 +4100,16 @@ impl Running {
                                 bookmark_action = Some(action);
                             }
                         },
+                        chrome::SidebarPanel::Passwords => {
+                            chrome::sidebar_panel_header(ui, panel);
+                            match passwords::panel(ui, settings, profiles, active_profile) {
+                                Some(passwords::PanelAction::Open(action)) => bookmark_action = Some(action),
+                                Some(passwords::PanelAction::Manage) => {
+                                    open_settings = Some(SettingsPage::Passwords);
+                                },
+                                None => {},
+                            }
+                        },
                     });
                 }
             }
@@ -4061,6 +4135,35 @@ impl Running {
                 },
                 _ => downloads.clear_notices(),
             }
+
+            // -- Servo: neplatný certifikát (náhradní řešení za Servo 0.8) --
+            // Tlačítko „Allow certificate temporarily“ na chybové stránce Serva nefunguje
+            // (fetch zahodí požadavek na `chrome:allowcert`). Nabídneme ruční přepnutí
+            // do Blinku, který má vlastní varování a výjimku. Sledovat nové verze Serva.
+            if is_servo_tab && !loading && tab_title == "Certificate error" {
+                egui::Panel::top("servo_cert_bar").show_inside(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        chrome::warning_icon(ui);
+                        ui.strong(t("Certifikát webu není platný."));
+                        ui.label(t("Servo zatím neumí povolit výjimku – v Blinku můžete pokračovat na vlastní riziko."));
+                        if ui
+                            .add_enabled(cef_available, egui::Button::new(t("Otevřít v Blinku")))
+                            .on_disabled_hover_text(t("CEF se nepodařilo spustit"))
+                            .clicked()
+                        {
+                            nav_action = Some(NavAction::SwitchEngine);
+                        }
+                        if ui.add_enabled(can_back, egui::Button::new(t("Zpět"))).clicked() {
+                            nav_action = Some(NavAction::Back);
+                        }
+                    });
+                    ui.add_space(4.0);
+                });
+            }
+
+            // -- Hesla (krok89): lišta „Uložit heslo pro …?“ nad stránkou --
+            passwords::save_bar(ui, tab.id, settings);
 
             // -- Hledání na stránce (Ctrl+F) – lišta nad stránkou --
             let mut find_command: Option<FindCommand> = None;
@@ -4297,6 +4400,13 @@ impl Running {
                             removed_group = outcome.removed_group;
                         }
                     },
+                }
+
+                // Hesla (krok89): nabídka uložených účtů pod přihlašovacím polem.
+                match passwords::field_popup(ui.ctx(), tab.id, rect, tab.zoom, current_url.as_ref(), settings) {
+                    Some(passwords::PopupAction::Fill(script)) => tab.run_script(script),
+                    Some(passwords::PopupAction::Manage) => open_settings = Some(SettingsPage::Passwords),
+                    None => {},
                 }
 
                 // Menu, rozbalovací seznam nebo dialog stránky.
@@ -4654,6 +4764,9 @@ impl Running {
                 tab.load(url);
             }
         } else {
+            if let Some(script) = password_fill.take() {
+                tab.run_script(script);
+            }
             match nav_action {
                 Some(NavAction::Back) => tab.go_back(),
                 Some(NavAction::Forward) => tab.go_forward(),
@@ -4787,6 +4900,7 @@ impl Running {
             self.bookmarks.remove_profile(id);
             self.history.remove_profile(id);
             self.notes.remove_profile(id);
+            passwords::remove_profile(id);
             self.start_pages.remove_profile(id);
             self.start_pages.save(&self.profiles);
             bookmarks_changed = true;

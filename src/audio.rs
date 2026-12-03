@@ -178,6 +178,86 @@ pub const SCROLL_JS: &str = r#"(() => {
   report();
 })();"#;
 
+/// Značka zpráv skriptu hesel (`__telson_pw:` + JSON) – krok89, viz `passwords.rs`.
+pub const PASSWORD_MARKER: &str = "__telson_pw:";
+
+/// Skript hesel: hlídá přihlašovací pole (fokus → nabídka účtů) a odeslání formuláře
+/// (→ nabídka uložení). Jen hlavní rám stránky. Pomocné funkce nechává ve
+/// `window.__telsonPw` pro vyplnění (`passwords::fill_js`).
+pub const PASSWORD_JS: &str = r#"(() => {
+  if (window.__telsonPw) return;
+  const W = window.__telsonPw = { open: false, lastSent: '' };
+  const send = o => console.log('__telson_pw:' + JSON.stringify(o));
+  W.visible = el => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled;
+  };
+  W.passwords = root => Array.from(root.querySelectorAll('input[type=password]')).filter(W.visible);
+  const textual = i => ['text', 'email', 'tel', ''].includes((i.getAttribute('type') || '').toLowerCase());
+  W.userField = (root, pw) => {
+    const inputs = Array.from(root.querySelectorAll('input')).filter(i => textual(i) && W.visible(i));
+    const named = inputs.find(i => /username|email/.test(i.autocomplete || ''));
+    if (named) return named;
+    let prev = null;
+    for (const i of inputs) {
+      if (!pw || (i.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING)) prev = i;
+    }
+    return prev;
+  };
+  W.root = el => el.form || document;
+  const kind = root => {
+    const pws = W.passwords(root);
+    return pws.some(p => p.autocomplete === 'new-password') || pws.length >= 2 ? 'new' : 'login';
+  };
+  const relevant = el => {
+    if (!(el instanceof HTMLInputElement) || !W.visible(el)) return false;
+    if (el.type === 'password') return true;
+    if (!textual(el)) return false;
+    const pws = W.passwords(W.root(el));
+    return pws.length > 0 && W.userField(W.root(el), pws[0]) === el;
+  };
+  const report = el => {
+    if (!relevant(el)) return;
+    W.field = el;
+    W.open = true;
+    W.focusedAt = Date.now();
+    const r = el.getBoundingClientRect();
+    send({ t: 'focus', kind: kind(W.root(el)), pw: el.type === 'password', x: r.left, y: r.top, w: r.width, h: r.height });
+  };
+  document.addEventListener('focusin', e => report(e.target), true);
+  // Klik do pole, které už fokus má (např. `autofocus` dřív, než se skript vložil, nebo
+  // nabídka zavřená Esc) – focusin nepřijde, nabídku otevře klik.
+  document.addEventListener('mousedown', e => {
+    if (e.target === document.activeElement) report(e.target);
+  }, true);
+  const hide = () => { if (W.open) { W.open = false; send({ t: 'blur' }); } };
+  document.addEventListener('focusout', e => { if (e.target === W.field) setTimeout(() => { if (document.activeElement !== W.field) hide(); }, 150); }, true);
+  // Posun hned po kliknutí (stránka posouvá pole do výřezu) nabídku nezavírá.
+  window.addEventListener('scroll', () => { if (Date.now() - (W.focusedAt || 0) > 400) hide(); }, { passive: true, capture: true });
+  window.addEventListener('resize', hide);
+  const capture = root => {
+    const pws = W.passwords(root).filter(p => p.value);
+    if (!pws.length) return;
+    const pw = pws[pws.length - 1];
+    const u = W.userField(root, pws[0]);
+    const user = u ? u.value : '';
+    const key = user + '\u0000' + pw.value;
+    if (W.lastSent === key) return;
+    W.lastSent = key;
+    send({ t: 'submit', user: user, pass: pw.value });
+  };
+  document.addEventListener('submit', e => capture(e.target), true);
+  document.addEventListener('click', e => {
+    const b = e.target.closest && e.target.closest('button, input[type=submit], input[type=image], [role=button]');
+    if (b) capture(b.form || document);
+  }, true);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target instanceof HTMLInputElement) capture(W.root(e.target));
+  }, true);
+  window.addEventListener('pagehide', () => capture(document), true);
+})();"#;
+
 /// Posun a velikost stránky (v CSS pixelech).
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScrollInfo {
@@ -260,6 +340,8 @@ pub struct ServoAudio {
     downloads: RefCell<HashMap<WebViewId, Vec<String>>>,
     /// Výsledek hledání na stránce: (počet nálezů, aktivní od 1).
     find: RefCell<HashMap<WebViewId, (usize, usize)>>,
+    /// Zprávy skriptu hesel (JSON bez značky) – vyzvedne je Telson.
+    passwords: RefCell<HashMap<WebViewId, Vec<String>>>,
 }
 
 impl ServoAudio {
@@ -275,8 +357,10 @@ impl ServoAudio {
                 // než se celá načte).
                 webview.evaluate_javascript(SCROLL_JS, |_| {});
                 webview.evaluate_javascript(DOWNLOAD_JS, |_| {});
+                webview.evaluate_javascript(PASSWORD_JS, |_| {});
             },
             LoadStatus::Complete => {
+                webview.evaluate_javascript(PASSWORD_JS, |_| {});
                 webview.evaluate_javascript(DETECT_JS, |_| {});
                 webview.evaluate_javascript(SCROLL_JS, |_| {});
                 webview.evaluate_javascript(DOWNLOAD_JS, |_| {});
@@ -290,6 +374,10 @@ impl ServoAudio {
 
     /// Volat ze `show_console_message`. Vrací `true`, když šlo o zprávu o zvuku.
     pub fn on_console_message(&self, webview: &WebView, message: &str) -> bool {
+        if let Some(json) = message.trim().strip_prefix(PASSWORD_MARKER) {
+            self.passwords.borrow_mut().entry(webview.id()).or_default().push(json.to_string());
+            return true;
+        }
         if let Some(url) = message.trim().strip_prefix(DOWNLOAD_MARKER) {
             self.downloads.borrow_mut().entry(webview.id()).or_default().push(url.trim().to_string());
             return true;
@@ -329,6 +417,7 @@ impl ServoAudio {
         self.muted.borrow_mut().remove(&webview);
         self.scroll.borrow_mut().remove(&webview);
         self.downloads.borrow_mut().remove(&webview);
+        self.passwords.borrow_mut().remove(&webview);
         self.find.borrow_mut().remove(&webview);
     }
 
@@ -352,6 +441,11 @@ impl ServoAudio {
     }
 
     /// Odkazy ke stažení, které stránka poslala od minula.
+    /// Zprávy skriptu hesel od minula.
+    pub fn take_password_messages(&self, webview: WebViewId) -> Vec<String> {
+        self.passwords.borrow_mut().remove(&webview).unwrap_or_default()
+    }
+
     pub fn take_downloads(&self, webview: WebViewId) -> Vec<String> {
         self.downloads.borrow_mut().remove(&webview).unwrap_or_default()
     }

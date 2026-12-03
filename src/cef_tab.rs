@@ -364,6 +364,8 @@ struct PageState {
     cursor: Option<CursorType>,
     /// Adresy, které chtěla stránka otevřít v novém okně – otevřeme je jako nové taby.
     popups: Vec<String>,
+    /// Zprávy skriptu hesel (JSON, jen z hlavního rámu) – krok89.
+    password_messages: Vec<String>,
     /// Text, který je ve stránce právě označený (pro Ctrl+C/X).
     selection: String,
     /// Stažená ikona stránky (RGBA, šířka, výška) a příznak, že je nová.
@@ -756,6 +758,12 @@ wrap_display_handler! {
             _line: c_int,
         ) -> c_int {
             let Some(message) = message.map(|m| m.to_string()) else { return 0 };
+            if let Some(json) = message.trim().strip_prefix(crate::audio::PASSWORD_MARKER) {
+                let mut state = self.h.state.borrow_mut();
+                state.password_messages.push(json.to_string());
+                state.request_redraw();
+                return 1;
+            }
             match crate::audio::parse(&message) {
                 Some(playing) => {
                     let source = source.map(|s| s.to_string()).unwrap_or_default();
@@ -1127,6 +1135,11 @@ wrap_load_handler! {
                 // z jednotlivých rámů.
                 let source = CefString::from(&frame.url());
                 frame.execute_java_script(Some(&code), Some(&source), 0);
+                // Hesla (krok89): jen hlavní rám – do cizích iframe se nevyplňuje.
+                if frame.is_main() != 0 {
+                    let code = CefString::from(crate::audio::PASSWORD_JS);
+                    frame.execute_java_script(Some(&code), Some(&source), 0);
+                }
             }
         }
 
@@ -1725,6 +1738,19 @@ impl CefView {
 
     pub fn favicon(&self) -> Option<egui::TextureId> {
         self.favicon.as_ref().map(|t| t.id())
+    }
+
+    /// Zprávy skriptu hesel (krok89).
+    pub fn take_password_messages(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().password_messages)
+    }
+
+    /// Spustí skript v hlavním rámu stránky (vyplnění hesla).
+    pub fn run_script(&self, code: String) {
+        if let Some(frame) = self.browser.main_frame() {
+            let code = CefString::from(code.as_str());
+            frame.execute_java_script(Some(&code), None, 0);
+        }
     }
 
     /// Adresy, které stránka chtěla otevřít v novém okně.
